@@ -466,8 +466,13 @@ public sealed class Issue83BeneficiaryB1Tests(PostgreSqlClientRuntimeDatabase da
             builder.Services.Remove(original);
             builder.Services.AddSingleton(ambiguous);
             builder.Services.AddScoped<ITenantTransactionExecutor>(sp =>
-                new AmbiguousOnceExecutor((ITenantTransactionExecutor)ActivatorUtilities.CreateInstance(
-                    sp, original.ImplementationType!), ambiguous));
+            {
+                var inner = original.ImplementationFactory is { } create
+                    ? create(sp)
+                    : ActivatorUtilities.CreateInstance(sp, original.ImplementationType
+                        ?? throw new InvalidOperationException("The tenant executor registration must have a factory or type."));
+                return new AmbiguousOnceExecutor((ITenantTransactionExecutor)inner, ambiguous);
+            });
         }
         builder.Services.RemoveAll<IHostedService>();
         builder.Services.RemoveAll<ICurrentTenantAccess>();
