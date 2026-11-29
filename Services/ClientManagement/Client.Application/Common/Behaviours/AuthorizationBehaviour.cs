@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using MediatR;
 using ClientManagement.Application.Common.Authorization;
+using ClientManagement.Application.Clients.Queries.GetBeneficiaryIdentity;
+using ClientManagement.Application.Clients.Queries.MyClients;
 using ClientManagement.Application.ActionWrites;
 
 namespace ClientManagement.Application.Common.Behaviours;
@@ -11,7 +13,8 @@ public sealed class AuthorizationBehaviour<TRequest, TResponse>(TenantOperation 
     ITenantTransactionExecutor transactions, PostCommitNotifications notifications,
     IActionWriteStore actionWrites, IActionAuthorityReads? authority = null,
     IActionWriteActivationGate? activation = null, ActionWriteAuthorityScope? actionScope = null,
-    TimeProvider? clock = null)
+    TimeProvider? clock = null, IMyClientsAssignmentReads? myClients = null,
+    IMyClientsReadSnapshot? myClientsSnapshot = null)
     : IPipelineBehavior<TRequest, TResponse> where TRequest : notnull
 {
     private static readonly Meter AuthorityMeter = new("ClientManagement.ActionAuthority.v1");
@@ -99,7 +102,13 @@ public sealed class AuthorizationBehaviour<TRequest, TResponse>(TenantOperation 
         var ordinaryMutation = ClientRequestActivityClassifier.Classify(typeof(TRequest))
             == ClientRequestActivity.OrdinaryOrganisationMutation;
         TResponse result;
-        if (ClientRequestActivityClassifier.RequiresNonReplayingOrdinary(typeof(TRequest)))
+        if (request is GetMyClientsPageQuery or GetMyClientContactsQuery
+            || request is GetBeneficiaryIdentityQuery && myClients?.IsConfigured == true)
+        {
+            result = await (myClientsSnapshot ?? throw new TenantAccessException(AccessFailure.Unavailable))
+                .ExecuteReadSnapshotAsync(_ => next(), cancellationToken);
+        }
+        else if (ClientRequestActivityClassifier.RequiresNonReplayingOrdinary(typeof(TRequest)))
         {
             try
             {

@@ -213,26 +213,47 @@ $sources = @(
     'Configure-BeneficiaryLookupApplications.ps1', 'Initialize-BeneficiaryLookupDatabases.ps1', 'New-BeneficiaryLookupTls.ps1',
     'Seed-BeneficiaryLookupData.ps1', 'Start-BeneficiaryLookupApplications.ps1', 'Start-BeneficiaryLookupInfrastructure.ps1'
 ) | ForEach-Object { "Deployments/local-stack/beneficiary-lookup/$_" }
+$myClientsSources = @(
+    'New-MyClientsFixture.ps1', 'Seed-MyClientsData.ps1', 'Start-MyClientsApplications.ps1'
+) | ForEach-Object { "Deployments/local-stack/my-clients/$_" }
+$supportInputs = @(
+    'Deployments/local-stack/beneficiary-lookup/compose.infrastructure.yaml'
+    'Deployments/local-stack/my-clients/compose.applications.yaml'
+    'Deployments/local-stack/my-clients/read-client-cohort.sql'
+    'Deployments/local-stack/my-clients/seal-client-cohort.sql'
+    'Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-MyClientsCoverage.ps1'
+)
 try {
-    foreach ($source in $sources) {
+    foreach ($source in @($sources) + @($myClientsSources) + $supportInputs) {
         $null = @(sonar analyze secrets (Join-Path $sourceRoot $source) 2>&1)
         if ($LASTEXITCODE -ne 0) { throw 'MVP02_TEST_SOURCE_SCAN_REJECTED' }
     }
     $collector = @{
-        SourceRoot=$sourceRoot; SourceFile=$sources; ReportFile=(Join-Path $directory 'beneficiary-lookup-coverage.xml')
+        SourceRoot=$sourceRoot; SourceFile=(@($sources) + @($myClientsSources))
+        ReportFile=(Join-Path $directory 'beneficiary-lookup-coverage.xml')
         TestAction={
             Test-Mvp02ApplicationSetup -SourceRoot $sourceRoot -PrivateRoot $privateRoot
             $databaseTests = Join-Path $PSScriptRoot 'Test-BeneficiaryLookupDatabases.ps1'
             . $databaseTests
             Test-Mvp02Databases -SourceRoot $sourceRoot -PrivateRoot $privateRoot
+            . (Join-Path $PSScriptRoot 'Test-MyClientsCoverage.ps1')
+            Test-MyClientsCoverage -SourceRoot $sourceRoot -PrivateRoot $privateRoot
         }
     }
     $sourceHashes = Invoke-PowerShellLineCoverage @collector
+    $coverage = [xml][IO.File]::ReadAllText($collector.ReportFile)
+    foreach ($source in $myClientsSources) {
+        $record = @($coverage.coverage.file | Where-Object { $_.path -ceq $source })
+        if ($record.Count -ne 1 -or @($record.lineToCover | Where-Object { $_.covered -ceq 'true' }).Count -eq 0) {
+            throw 'MY_CLIENTS_COVERAGE_EXECUTED_LINES_UNAVAILABLE'
+        }
+    }
     $revision = (git --no-optional-locks -C $sourceRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $revision -cnotmatch '^[a-f0-9]{40}$') { throw 'MVP02_TEST_SOURCE_IDENTITY_UNAVAILABLE' }
     [IO.File]::WriteAllText((Join-Path $directory 'beneficiary-lookup-source.json'),
         (@{revision=$revision;sources=@($sourceHashes)} | ConvertTo-Json -Depth 5))
     Write-Output 'MVP02 Windows synthetic configuration, TLS and private orchestration tests passed.'
+    Write-Output 'My Clients Windows orchestration, attestation and bounded HTTPS retry fixtures passed.'
 } finally {
     $verifiedDirectory = (Resolve-Path -LiteralPath $directory).ProviderPath
     $verifiedFixture = (Resolve-Path -LiteralPath $privateRoot).ProviderPath

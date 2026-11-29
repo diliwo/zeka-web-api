@@ -63,11 +63,16 @@ namespace Zeka.Gateway
         private const string Prefix = "GatewayBrowserTransport";
         private const string BeneficiariesPath = "/api/v1/beneficiaries/";
         private const string IdentitySuffix = "/identity";
+        private const string MyClientsPath = BeneficiariesPath + "my-clients/";
+        private const string MyClientsPagesPath = MyClientsPath + "pages/";
+        private const string ContactsSuffix = "/contacts";
         private const string OrganisationHeader = "X-Organisation-Id";
-        private static readonly (string Method, string Path)[] ClientRoutes =
+        private static readonly (string Key, string Method, string Path)[] ClientRoutes =
         [
-            ("POST", BeneficiariesPath + "lookup"),
-            ("GET", BeneficiariesPath + "{beneficiaryId}" + IdentitySuffix)
+            ("POST", "POST", BeneficiariesPath + "lookup"),
+            ("GET", "GET", BeneficiariesPath + "{beneficiaryId}" + IdentitySuffix),
+            ("MyClientsPage", "GET", MyClientsPagesPath + "{page}"),
+            ("MyClientContacts", "GET", MyClientsPath + "{beneficiaryId}" + ContactsSuffix)
         ];
         private static readonly (string Method, string Path)[] Routes =
         [
@@ -135,12 +140,12 @@ namespace Zeka.Gateway
                     || route.UpstreamPathTemplate?.StartsWith(BeneficiariesPath, StringComparison.OrdinalIgnoreCase) == true))
                 return;
 
-            // Only the two reviewed Client routes can use this authority. JSON routes cannot retarget them.
+            // Only these explicit Client routes can use this authority. JSON routes cannot retarget them.
             foreach (var route in ClientRoutes)
             {
                 file.Routes.Add(new FileRoute
                 {
-                    Key = "GatewayClientTransport:" + route.Method,
+                    Key = "GatewayClientTransport:" + route.Key,
                     UpstreamPathTemplate = route.Path,
                     DownstreamPathTemplate = route.Path,
                     UpstreamHttpMethod = [route.Method],
@@ -278,7 +283,9 @@ namespace Zeka.Gateway
         {
             "/api/v1/tenant-access/{organisationId}" => GuidSegment(path, "/api/v1/tenant-access/", ""),
             "/api/v1/browser-organisations/{organisationId}/access" => GuidSegment(path, "/api/v1/browser-organisations/", "/access"),
-            BeneficiariesPath + "{beneficiaryId}" + IdentitySuffix => BeneficiaryIdentityPath(path),
+            BeneficiariesPath + "{beneficiaryId}" + IdentitySuffix => PositiveIntegerSegment(path, BeneficiariesPath, IdentitySuffix),
+            MyClientsPagesPath + "{page}" => PositiveIntegerSegment(path, MyClientsPagesPath, ""),
+            MyClientsPath + "{beneficiaryId}" + ContactsSuffix => PositiveIntegerSegment(path, MyClientsPath, ContactsSuffix),
             _ => template == path
         };
 
@@ -287,12 +294,12 @@ namespace Zeka.Gateway
                 && path.StartsWith(prefix, StringComparison.Ordinal) && path.EndsWith(suffix, StringComparison.Ordinal)
                 && Guid.TryParseExact(path.Substring(prefix.Length, 36), "D", out var id) && id != Guid.Empty;
 
-        private static bool BeneficiaryIdentityPath(string path)
+        private static bool PositiveIntegerSegment(string path, string prefix, string suffix)
         {
-            if (path.Length <= BeneficiariesPath.Length + IdentitySuffix.Length
-                || !path.StartsWith(BeneficiariesPath, StringComparison.Ordinal)
-                || !path.EndsWith(IdentitySuffix, StringComparison.Ordinal)) return false;
-            var segment = path.AsSpan(BeneficiariesPath.Length, path.Length - BeneficiariesPath.Length - IdentitySuffix.Length);
+            if (path.Length <= prefix.Length + suffix.Length
+                || !path.StartsWith(prefix, StringComparison.Ordinal)
+                || !path.EndsWith(suffix, StringComparison.Ordinal)) return false;
+            var segment = path.AsSpan(prefix.Length, path.Length - prefix.Length - suffix.Length);
             return segment[0] != '0'
                 && int.TryParse(segment, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0;
         }

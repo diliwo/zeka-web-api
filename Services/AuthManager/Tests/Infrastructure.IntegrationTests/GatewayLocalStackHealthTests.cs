@@ -344,7 +344,8 @@ public sealed class GatewayBeneficiaryTransportTests : GatewayTransportFixture
     {
         await using var host = await StartAsync(configure: ConfigureClientTarget);
         var routes = host.Routes.Routes.Where(route => route.Key?.StartsWith("GatewayClientTransport:") == true).ToArray();
-        Assert.Equal(2, routes.Length);
+        Assert.Equal(4, routes.Length);
+        Assert.Equal(4, routes.Select(route => route.Key).Distinct().Count());
         Assert.All(routes, route =>
         {
             Assert.Equal("https", route.DownstreamScheme);
@@ -363,6 +364,10 @@ public sealed class GatewayBeneficiaryTransportTests : GatewayTransportFixture
             route.UpstreamPathTemplate == "/api/v1/beneficiaries/lookup").UpstreamHttpMethod));
         Assert.Equal("GET", Assert.Single(Assert.Single(routes, route =>
             route.UpstreamPathTemplate == "/api/v1/beneficiaries/{beneficiaryId}/identity").UpstreamHttpMethod));
+        Assert.Equal("GET", Assert.Single(Assert.Single(routes, route =>
+            route.UpstreamPathTemplate == "/api/v1/beneficiaries/my-clients/pages/{page}").UpstreamHttpMethod));
+        Assert.Equal("GET", Assert.Single(Assert.Single(routes, route =>
+            route.UpstreamPathTemplate == "/api/v1/beneficiaries/my-clients/{beneficiaryId}/contacts").UpstreamHttpMethod));
         Assert.All(host.Routes.Routes.Where(route => route.Key?.StartsWith("GatewayBrowserTransport:") == true),
             route => Assert.Equal("auth.example.invalid", Assert.Single(route.DownstreamHostAndPorts).Host));
         await AssertHealthAsync(host.Http, "/health/ready", HttpStatusCode.OK);
@@ -370,7 +375,9 @@ public sealed class GatewayBeneficiaryTransportTests : GatewayTransportFixture
         foreach (var (method, path) in new[]
         {
             (HttpMethod.Post, "/api/v1/beneficiaries/lookup"),
-            (HttpMethod.Get, "/api/v1/beneficiaries/42/identity")
+            (HttpMethod.Get, "/api/v1/beneficiaries/42/identity"),
+            (HttpMethod.Get, "/api/v1/beneficiaries/my-clients/pages/1"),
+            (HttpMethod.Get, "/api/v1/beneficiaries/my-clients/42/contacts")
         })
         {
             var organisation = Guid.NewGuid().ToString("D");
@@ -440,6 +447,61 @@ public sealed class GatewayBeneficiaryTransportTests : GatewayTransportFixture
         Assert.Equal(status, response.StatusCode);
         Assert.True(response.Headers.CacheControl?.NoStore);
         Assert.Empty(await response.Content.ReadAsStringAsync());
+        Assert.Empty(host.Received);
+    }
+
+    [Theory]
+    [InlineData("POST", "/api/v1/beneficiaries/my-clients/pages/1")]
+    [InlineData("POST", "/api/v1/beneficiaries/my-clients/42/contacts")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients")]
+    [InlineData("GET", "/api/v1/beneficiaries/My-Clients/pages/1")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/pages/%31")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/pages/1/")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/pages/0")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/pages/01")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/pages/-1")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/pages/2147483648")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/pages/1/extra")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/0/contacts")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/042/contacts")]
+    [InlineData("GET", "/api/v1/beneficiaries/my-clients/42/contacts/extra")]
+    public async Task My_clients_is_not_a_wildcard_browser_route(string method, string path)
+    {
+        await using var host = await StartAsync(configure: ConfigureClientTarget);
+        using var request = ClientRequest(new HttpMethod(method), path, Guid.NewGuid().ToString("D"));
+        request.RequestUri = new Uri(Origin + path, new UriCreationOptions { DangerousDisablePathAndQueryCanonicalization = true });
+        using var response = await host.Https.SendAsync(request);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        Assert.Empty(await response.Content.ReadAsStringAsync());
+        Assert.Empty(host.Received);
+    }
+
+    [Theory]
+    [InlineData("/api/v1/beneficiaries/my-clients/pages/1")]
+    [InlineData("/api/v1/beneficiaries/my-clients/42/contacts")]
+    public async Task My_clients_requires_existing_client_transport_checks(string path)
+    {
+        await using var host = await StartAsync(configure: ConfigureClientTarget);
+        var organisation = Guid.NewGuid().ToString("D");
+        using var withQuery = ClientRequest(HttpMethod.Get, path + "?organisationId=" + organisation, organisation);
+        using var withoutBearer = ClientRequest(HttpMethod.Get, path, organisation);
+        withoutBearer.Headers.Authorization = null;
+        using var withoutOrganisation = ClientRequest(HttpMethod.Get, path, organisation);
+        withoutOrganisation.Headers.Remove("X-Organisation-Id");
+
+        foreach (var (request, expectedStatus) in new[]
+        {
+            (withQuery, HttpStatusCode.BadRequest),
+            (withoutBearer, HttpStatusCode.Unauthorized),
+            (withoutOrganisation, HttpStatusCode.Forbidden)
+        })
+        {
+            using var response = await host.Https.SendAsync(request);
+            Assert.Equal(expectedStatus, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            Assert.Empty(await response.Content.ReadAsStringAsync());
+        }
         Assert.Empty(host.Received);
     }
 

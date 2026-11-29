@@ -1,3 +1,4 @@
+using ClientManagement.Application.Clients.Queries.MyClients;
 using ClientManagement.Application.Common.Authorization;
 using Zeka.Extensions.MultiTenancy.Abstractions;
 
@@ -7,6 +8,10 @@ public sealed class TenantAccessMiddleware(RequestDelegate next, ILogger<TenantA
 {
     public async Task InvokeAsync(HttpContext http)
     {
+        var requestType = http.GetEndpoint()?.Metadata.GetMetadata<TenantRequestPolicyAttribute>()?.RequestType;
+        if (requestType == typeof(GetMyClientsPageQuery) || requestType == typeof(GetMyClientContactsQuery))
+            http.Response.Headers.CacheControl = "no-store";
+
         var requestCorrelationId = http.TraceIdentifier;
         try { await next(http); }
         catch (TenantAccessException exception)

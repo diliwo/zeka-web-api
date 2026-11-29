@@ -1326,6 +1326,10 @@ jobs:
                   "Configure-BeneficiaryLookupApplications", "Initialize-BeneficiaryLookupDatabases", "New-BeneficiaryLookupTls",
                   "Seed-BeneficiaryLookupData", "Start-BeneficiaryLookupApplications", "Start-BeneficiaryLookupInfrastructure"
               )
+          } | {
+              f"Deployments/local-stack/my-clients/{name}.ps1" for name in (
+                  "New-MyClientsFixture", "Seed-MyClientsData", "Start-MyClientsApplications"
+              )
           }
           if set(directory.iterdir()) != {report, receipt} or report.stat().st_size > 1_000_000 or receipt.stat().st_size > 8_000:
               raise SystemExit("Unexpected MVP02 coverage artifact members or sizes.")
@@ -1435,14 +1439,79 @@ jobs:
             /d:sonar.cs.vscoveragexml.reportsPaths="TestResults/microsoft-coverage/*.xml" \
             /d:sonar.python.coverage.reportPaths="TestResults/python-coverage/coverage.xml" \
             /d:sonar.coverageReportPaths="TestResults/powershell-coverage/powershell-coverage.xml,TestResults/beneficiary-lookup-coverage/beneficiary-lookup-coverage.xml" \
+            /d:sonar.coverage.exclusions="Deployments/local-stack/**" \
             /d:sonar.javascript.lcov.reportPaths="TestResults/beneficiary-lookup-enrollment/coverage.lcov" \
-            /d:sonar.test.inclusions="scripts/ci/tests/test_application_conformance.py,scripts/ci/tests/test_c1_ratchet.py,scripts/ci/tests/test_c1_ratchet_context.py,Tools/Shared/Test-OwnerSqlInventory.py,scripts/ci/tests/test_strict_restore_graph.py,scripts/ci/tests/test_c1_ratchet_jobs.py,Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Test-Configuration.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-DatabaseBootstrap.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-W3NativeDiagnostics.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-W3AtomicWrite.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/PowerShellLineCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-PowerShellLineCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-AuthHttpsConfiguration.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/PowerShellCoverageChild.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-PowerShellCoverageChild.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerAdmission.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightQueries.ps1,Tools/Zeka.AuthOwnerProvision.Tests/WorkerRotation/Test-WorkerRotation.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-SafePostgresDiagnostics.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightPrivileges.ps1,Tools/Zeka.AuthOwnerProvision.Tests/BuildContext/Test-OwnerHelperBuildContext.ps1,Tools/Zeka.AuthOwnerProvision.Tests/BuildContext/Test-OwnerImageContainment.py,Shared/WorkerCredentials.TestSupport/ProtectedWorkerCredentialTests.cs,Shared/StaffProjectionTransportTests.cs,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupDatabases.ps1,Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Enroll-BeneficiaryLookupSyntheticAccounts.test.cjs" \
+            /d:sonar.test.inclusions="scripts/ci/tests/test_application_conformance.py,scripts/ci/tests/test_c1_ratchet.py,scripts/ci/tests/test_c1_ratchet_context.py,Tools/Shared/Test-OwnerSqlInventory.py,scripts/ci/tests/test_strict_restore_graph.py,scripts/ci/tests/test_c1_ratchet_jobs.py,Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Test-Configuration.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-DatabaseBootstrap.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-W3NativeDiagnostics.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-W3AtomicWrite.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/PowerShellLineCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-PowerShellLineCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-AuthHttpsConfiguration.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/PowerShellCoverageChild.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-PowerShellCoverageChild.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerAdmission.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightQueries.ps1,Tools/Zeka.AuthOwnerProvision.Tests/WorkerRotation/Test-WorkerRotation.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-SafePostgresDiagnostics.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightPrivileges.ps1,Tools/Zeka.AuthOwnerProvision.Tests/BuildContext/Test-OwnerHelperBuildContext.ps1,Tools/Zeka.AuthOwnerProvision.Tests/BuildContext/Test-OwnerImageContainment.py,Shared/WorkerCredentials.TestSupport/ProtectedWorkerCredentialTests.cs,Shared/StaffProjectionTransportTests.cs,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-MyClientsCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupDatabases.ps1,Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Enroll-BeneficiaryLookupSyntheticAccounts.test.cjs" \
             /d:sonar.qualitygate.wait=true \
             /d:sonar.qualitygate.timeout=300 \
             /d:sonar.token="${SONAR_TOKEN}"
 
       - name: Build for analysis
-        run: dotnet build zeka-web-api.sln --configuration Release --no-restore --no-incremental
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          base = Path.cwd()
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != os.environ["EXPECTED_HEAD"]:
+              raise SystemExit("Sonar build source revision differs from the exact candidate.")
+          client = base / "Services/ClientManagement"
+          projects = (
+              client / "Client.Application/ClientManagement.Application.csproj",
+              client / "Client.Infrastructure/ClientManagement.Infrastructure.csproj",
+              client / "Client.API/ClientManagement.API.csproj",
+          )
+          if any(not project.is_file() or project.resolve() != project
+                 or not re.fullmatch(r"[-/.a-zA-Z0-9_]+", str(project)) for project in projects):
+              raise SystemExit("Unexpected Sonar production project path.")
+
+          hook_variable = "CustomAfterMicrosoftCommonTargets"
+          prior_variable = "ZekaSonarPriorCustomAfterMicrosoftCommonTargets"
+          if prior_variable in os.environ:
+              raise SystemExit("The Sonar build hook environment is already occupied.")
+          prior = os.environ.get(hook_variable, "")
+          if prior and not re.fullmatch(r"[-/.a-zA-Z0-9_ ]+", prior):
+              raise SystemExit("The existing MSBuild hook path cannot be imported safely.")
+          if prior and not Path(prior).is_absolute():
+              # The original relative Import belongs to Microsoft.Common.CurrentVersion.targets.
+              sdk = subprocess.check_output([
+                  "dotnet", "msbuild", str(projects[0]), "-nologo", "-p:Configuration=Release", "-getProperty:MSBuildToolsPath"
+              ], text=True).strip()
+              if not Path(sdk).is_absolute() or not (Path(sdk) / "Microsoft.Common.CurrentVersion.targets").is_file():
+                  raise SystemExit("Cannot locate the original MSBuild hook import directory.")
+              prior = str(Path(sdk) / prior)
+
+          with tempfile.TemporaryDirectory(prefix="zeka-sonar-main-", dir=os.environ["RUNNER_TEMP"]) as directory:
+              hook = Path(directory) / "ClientProduction.targets"
+              if prior and Path(prior).resolve() == hook.resolve():
+                  raise SystemExit("The existing MSBuild hook collides with the Sonar wrapper.")
+              root = ET.Element("Project")
+              defaults = ET.SubElement(root, "PropertyGroup")
+              import_property = "_ZekaSonarPriorCustomAfter"
+              ET.SubElement(defaults, import_property).text = f"$({prior_variable})"
+              ET.SubElement(defaults, import_property, Condition=f"'$({import_property})' == ''").text = (
+                  "$(MSBuildExtensionsPath)/v$(MSBuildToolsVersion)/Custom.After.Microsoft.Common.targets"
+              )
+              ET.SubElement(root, "Import", Project=f"$({import_property})",
+                            Condition=f"'$({import_property})' != '' and Exists('$({import_property})')")
+              main_conditions = " or ".join(f"'$(MSBuildProjectFullPath)' == '{project}'" for project in projects)
+              main = ET.SubElement(root, "PropertyGroup", Condition=f"({main_conditions}) and '$(SonarQubeTestProject)' == ''")
+              ET.SubElement(main, "SonarQubeTestProject").text = "false"
+              ET.ElementTree(root).write(hook, encoding="utf-8", xml_declaration=True)
+
+              # A project-defined hook may still override this process default. The final scope proof must then pass.
+              environment = dict(os.environ, **{hook_variable: str(hook), prior_variable: prior})
+              result = subprocess.run([
+                  "dotnet", "build", "zeka-web-api.sln", "--configuration", "Release", "--no-restore", "--no-incremental"
+              ], env=environment, check=False)
+              raise SystemExit(result.returncode)
+          PY
 
       - name: Verify configuration assertions are classified as test source
         run: |
@@ -1461,6 +1530,8 @@ jobs:
               (base / "Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightQueries.ps1").resolve():
                   (base / "Tools/Zeka.AuthOwnerProvision.Tests/Zeka.AuthOwnerProvision.Tests.csproj").resolve(),
               (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1").resolve():
+                  (base / "Tools/Zeka.DbMigrate.Tests/Zeka.DbMigrate.Tests.csproj").resolve(),
+              (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-MyClientsCoverage.ps1").resolve():
                   (base / "Tools/Zeka.DbMigrate.Tests/Zeka.DbMigrate.Tests.csproj").resolve(),
               (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupDatabases.ps1").resolve():
                   (base / "Tools/Zeka.DbMigrate.Tests/Zeka.DbMigrate.Tests.csproj").resolve(),
@@ -1710,6 +1781,7 @@ jobs:
           base = Path.cwd()
           assertion_scripts = {
               (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1").resolve(),
+              (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-MyClientsCoverage.ps1").resolve(),
               (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupDatabases.ps1").resolve(),
               (base / "Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Enroll-BeneficiaryLookupSyntheticAccounts.test.cjs").resolve(),
               *{(base / "Tools/Zeka.AuthOwnerProvision.Tests/BuildContext" / name).resolve()
@@ -1726,6 +1798,8 @@ jobs:
               },
           }
           main_scripts = {
+              *{(base / "Deployments/local-stack/my-clients" / name).resolve()
+                for name in ("New-MyClientsFixture.ps1", "Seed-MyClientsData.ps1", "Start-MyClientsApplications.ps1")},
               *{(base / "Deployments/local-stack/beneficiary-lookup" / name).resolve()
                 for name in ("Configure-BeneficiaryLookupApplications.ps1", "Initialize-BeneficiaryLookupDatabases.ps1", "New-BeneficiaryLookupTls.ps1",
                              "Seed-BeneficiaryLookupData.ps1", "Start-BeneficiaryLookupApplications.ps1", "Start-BeneficiaryLookupInfrastructure.ps1",
@@ -1806,7 +1880,35 @@ jobs:
 
           namespace = "{http://www.sonarsource.com/msbuild/integration/2015/1}"
           artifacts = (base / ".sonarqube").resolve()
-          owners = {path: [] for path in linked_csharp}
+          client = base / "Services/ClientManagement"
+          production_sources = {
+              "Client.Application/ClientManagement.Application.csproj": (
+                  "Clients/Queries/GetBeneficiaryIdentity/GetBeneficiaryIdentityQuery.cs",
+                  "Clients/Queries/MyClients/MyClientsQueries.cs", "Clients/Queries/MyClients/MyClientsResponse.cs",
+                  "Common/Behaviours/AuthorizationBehaviour.cs",
+              ),
+              "Client.Infrastructure/ClientManagement.Infrastructure.csproj": (
+                  "DependencyInjection.cs", "Persistence/MyClientsAssignmentReads.cs",
+                  "Persistence/MyClientsSyntheticScope.cs", "Persistence/TenantTransactionAttempt.cs",
+              ),
+              "Client.API/ClientManagement.API.csproj": (
+                  "Controllers/BeneficiariesController.cs", "Services/TenantAccessMiddleware.cs",
+              ),
+          }
+          client_sources = {
+              (client / project).parent / source: (client / project, "Product", "false")
+              for project, sources in production_sources.items() for source in sources
+          }
+          gateway = base / "ApiGateways/Ocelot.ApiGateway"
+          client_sources[gateway / "Program.cs"] = (gateway / "Ocelot.ApiGateway.csproj", "Product", "false")
+          for project, source in (
+              ("Tests/Application.UnitTests/Application.UnitTests.csproj", "MyClientsContractTests.cs"),
+              ("Tests/Infrastructure.IntegrationTests/Infrastructure.IntegrationTests.csproj", "MyClientsHttpTests.cs"),
+          ):
+              owner = client / project
+              client_sources[owner.parent / source] = (owner, "Test", "false")
+
+          owners = {path: [] for path in linked_csharp | client_sources.keys()}
           try:
               infos = sorted((artifacts / "out").glob("*/ProjectInfo.xml"))
               if not infos:
@@ -1844,14 +1946,20 @@ jobs:
               proof["metadataBound"] = True
           except (OSError, UnicodeError, ET.ParseError, ValueError):
               refuse("PROJECT_METADATA_UNREADABLE")
+          linked_owners = [owners[path] for path in linked_csharp]
           proof["exactOwners"] = all(len(values) == 2 and {value[0] for value in values} == expected_owners
-                                     for values in owners.values())
-          proof["ownersTest"] = all(value[1] == "Test" for values in owners.values() for value in values)
-          proof["ownersIncluded"] = all(value[2] == "false" for values in owners.values() for value in values)
+                                     for values in linked_owners)
+          proof["ownersTest"] = all(value[1] == "Test" for values in linked_owners for value in values)
+          proof["ownersIncluded"] = all(value[2] == "false" for values in linked_owners for value in values)
           if not all(proof.values()):
               refuse("PROJECT_OWNERSHIP_REJECTED")
+          for path, exact_owner in client_sources.items():
+              if owners[path] != [exact_owner]:
+                  raise SystemExit(f"Unexpected Sonar project/category for {path.relative_to(base)}.")
+              if exact_owner[1] == "Product" and (path not in scopes["sonar.sources"] or path in scopes["sonar.tests"]):
+                  raise SystemExit(f"Production C# is missing from the final MAIN scope: {path.relative_to(base)}.")
           print("Linked C# TEST proof: " + json.dumps(proof, sort_keys=True))
-          print("Final scanner input: script scopes preserved; linked C# assertions have exact included TEST owners and filters.")
+          print("Final scanner input: script scopes preserved; ten Client production files and Gateway stay MAIN; Client test projects stay TEST.")
           PY
 
   mvp_validation:

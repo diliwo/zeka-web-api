@@ -150,7 +150,8 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
             .OrderBy(x => x.Name).ToDictionary(x => x.Name, x => x.Value.Clone()));
     }
 
-    private async Task<WebApplication> Host(Access access, ILoggerProvider? logs = null)
+    private async Task<WebApplication> Host(Access access, ILoggerProvider? logs = null,
+        IReadOnlyDictionary<string, string?>? settings = null, TimeProvider? clock = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
         builder.Logging.ClearProviders();
@@ -161,6 +162,10 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
             ["ConnectionStrings:ClientApiConnection"] = database.RuntimeConnectionString,
             ["FileServerPath"] = Path.GetTempPath()
         });
+        if (settings is not null)
+            builder.Configuration.AddInMemoryCollection(settings);
+        if (clock is not null)
+            builder.Services.AddSingleton(clock);
         builder.Services.AddTenantContext();
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddSingleton<ClientManagement.Core.Interfaces.ICurrentUserService, CurrentUserService>();
@@ -186,10 +191,10 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
         return app;
     }
 
-    private static HttpClient Client(WebApplication app, Guid organisation)
+    private static HttpClient Client(WebApplication app, Guid organisation, string subject = "synthetic-worker")
     {
         var client = app.GetTestClient();
-        client.DefaultRequestHeaders.Add("X-Test-User", "synthetic-worker");
+        client.DefaultRequestHeaders.Add("X-Test-User", subject);
         client.DefaultRequestHeaders.Add("X-Organisation-Id", organisation.ToString("D"));
         return client;
     }
@@ -251,9 +256,9 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
     {
         public const string SchemeName = "DossierLookupTest";
         protected override Task<AuthenticateResult> HandleAuthenticateAsync() => Task.FromResult(
-            Request.Headers.ContainsKey("X-Test-User")
+            Request.Headers.TryGetValue("X-Test-User", out var subject) && subject.Count == 1
                 ? AuthenticateResult.Success(new(new ClaimsPrincipal(new ClaimsIdentity(
-                    [new Claim(ClaimTypes.NameIdentifier, "synthetic-worker")], SchemeName)), SchemeName))
+                    [new Claim(ClaimTypes.NameIdentifier, subject.ToString())], SchemeName)), SchemeName))
                 : AuthenticateResult.NoResult());
     }
 }
