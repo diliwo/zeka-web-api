@@ -191,10 +191,10 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
         return app;
     }
 
-    private static HttpClient Client(WebApplication app, Guid organisation)
+    private static HttpClient Client(WebApplication app, Guid organisation, string subject = "synthetic-worker")
     {
         var client = app.GetTestClient();
-        client.DefaultRequestHeaders.Add("X-Test-User", "synthetic-worker");
+        client.DefaultRequestHeaders.Add("X-Test-User", subject);
         client.DefaultRequestHeaders.Add("X-Organisation-Id", organisation.ToString("D"));
         return client;
     }
@@ -256,9 +256,9 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
     {
         public const string SchemeName = "DossierLookupTest";
         protected override Task<AuthenticateResult> HandleAuthenticateAsync() => Task.FromResult(
-            Request.Headers.ContainsKey("X-Test-User")
+            Request.Headers.TryGetValue("X-Test-User", out var subject) && subject.Count == 1
                 ? AuthenticateResult.Success(new(new ClaimsPrincipal(new ClaimsIdentity(
-                    [new Claim(ClaimTypes.NameIdentifier, "synthetic-worker")], SchemeName)), SchemeName))
+                    [new Claim(ClaimTypes.NameIdentifier, subject.ToString())], SchemeName)), SchemeName))
                 : AuthenticateResult.NoResult());
     }
 }

@@ -62,12 +62,14 @@ internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext data
         var instant = DateTime.SpecifyKind(clock.GetUtcNow().UtcDateTime, DateTimeKind.Unspecified);
         var worker = await RequireFixtureAsync(cancellationToken);
         var organisation = operation.OrganisationId;
-        var active = database.SocialCases.AsNoTracking().Where(s => s.OrganisationId == organisation
-            && !s.Softdelete && s.StartDate <= instant && (s.EndDate == null || instant < s.EndDate));
-        var mine = active.Where(s => s.SocialWorkerId == worker);
-
         var clients = database.Clients.AsNoTracking()
             .Where(c => c.OrganisationId == organisation && !c.Softdelete && c.Id > 0);
+        if (worker is not { } workerId)
+            return clients.Where(_ => false);
+
+        var active = database.SocialCases.AsNoTracking().Where(s => s.OrganisationId == organisation
+            && !s.Softdelete && s.StartDate <= instant && (s.EndDate == null || instant < s.EndDate));
+        var mine = active.Where(s => s.SocialWorkerId == workerId);
         if (beneficiaryId is { } id)
             clients = clients.Where(c => c.Id == id);
 
@@ -77,25 +79,41 @@ internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext data
         return candidates.Where(c => active.Count(s => s.ClientId == c.Id) == 1);
     }
 
-    private async Task<int> RequireFixtureAsync(CancellationToken cancellationToken)
+    private async Task<int?> RequireFixtureAsync(CancellationToken cancellationToken)
     {
         var organisation = operation.OrganisationId;
-        var expectedFingerprint = scope.Fingerprint(organisation);
+        var cohort = scope.Cohort(organisation);
         if (scope.Database is null || scope.DatabaseIdentity is null
-            || expectedFingerprint is null || operation.MembershipId == Guid.Empty
+            || cohort is null || operation.MembershipId == Guid.Empty
             || !await transaction.MatchesMyClientsFixtureAsync(scope.Database, scope.DatabaseIdentity, cancellationToken))
             throw new TenantAccessException(AccessFailure.Unavailable);
 
         var actual = await transaction.ReadMyClientsFixtureFingerprintAsync(cancellationToken);
-        if (!string.Equals(actual, expectedFingerprint, StringComparison.Ordinal))
+        if (!string.Equals(actual, cohort.Fingerprint, StringComparison.Ordinal))
             throw new TenantAccessException(AccessFailure.Unavailable);
 
         var membership = operation.MembershipId;
         var worker = await database.SocialWorkers.AsNoTracking()
-            .Where(w => w.OrganisationId == organisation && w.OrganisationMembershipId == membership
-                && w.Id > 0 && !w.Softdelete && w.ProjectionVersion > 0 && w.LastProjectionEventId != Guid.Empty)
-            .Select(w => (int?)w.Id).SingleOrDefaultAsync(cancellationToken);
-        return worker ?? throw new TenantAccessException(AccessFailure.Unavailable);
+            .Where(w => w.OrganisationId == organisation && w.OrganisationMembershipId == membership)
+            .Select(w => new { w.Id, w.Softdelete, w.ProjectionVersion, w.LastProjectionEventId })
+            .SingleOrDefaultAsync(cancellationToken);
+
+        if (cohort.NonWorkerOwner is { } owner)
+        {
+            var ownerSubject = Guid.TryParseExact(operation.SubjectId, "D", out var subject) && subject == owner.SubjectId;
+            var ownerMembership = owner.MembershipId == membership;
+            if (ownerSubject || ownerMembership)
+            {
+                if (ownerSubject && ownerMembership && worker is null && !operation.AssignedOnly)
+                    return null;
+                throw new TenantAccessException(AccessFailure.Unavailable);
+            }
+        }
+
+        if (worker is not { Id: > 0, Softdelete: false, ProjectionVersion: > 0 }
+            || worker.LastProjectionEventId == Guid.Empty)
+            throw new TenantAccessException(AccessFailure.Unavailable);
+        return worker.Id;
     }
 
     [LoggerMessage(EventId = 1704, Level = LogLevel.Warning, Message = "MY_CLIENTS_ASSIGNMENT_OVERLAP")]

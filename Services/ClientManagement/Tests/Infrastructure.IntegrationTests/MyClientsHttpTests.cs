@@ -264,6 +264,88 @@ public sealed partial class DossierLookupHttpTests
         Assert.Equal(0, access.Calls);
     }
 
+    [Fact]
+    public async Task My_clients_proves_an_unprojected_owner_empty_but_refuses_either_identity_mismatch()
+    {
+        var access = new Access(assignedOnly: false);
+        var owner = Guid.NewGuid();
+        var ownerMembership = access.Membership;
+        var workerMembership = Guid.NewGuid();
+        var clientId = await SeedMyClients(access.Organisation, (workerMembership, Handover.AddMinutes(-15), null));
+        var settings = await BindMyClientsAsync(access.Organisation);
+        AttestOwner(settings, owner, ownerMembership);
+        await using var app = await Host(access, settings: settings, clock: new MyClientsClock(Handover));
+        using var ownerHttp = Client(app, access.Organisation, owner.ToString("D"));
+        Assert.Empty(await MyClientsItems(ownerHttp));
+        await ExpectNoMyClientsData(ownerHttp, ContactsRoute(clientId), HttpStatusCode.NotFound);
+        await ExpectNoMyClientsData(ownerHttp, IdentityRoute(clientId), HttpStatusCode.NotFound);
+
+        using var workerHttp = Client(app, access.Organisation, Guid.NewGuid().ToString("D"));
+        await ExpectNoMyClientsData(workerHttp, MyClientsPage, HttpStatusCode.ServiceUnavailable);
+
+        access.Membership = workerMembership;
+        await ExpectNoMyClientsData(ownerHttp, MyClientsPage, HttpStatusCode.ServiceUnavailable);
+        Assert.Equal(new[] { clientId }, await MyClientsItems(workerHttp));
+
+        access.Membership = ownerMembership;
+        access.Permissions = ["Clients.ViewAssigned"];
+        await ExpectNoMyClientsData(ownerHttp, MyClientsPage, HttpStatusCode.ServiceUnavailable);
+        access.Permissions = [];
+        await ExpectNoMyClientsData(ownerHttp, MyClientsPage, HttpStatusCode.Forbidden);
+    }
+
+    [Theory]
+    [InlineData("SubjectId")]
+    [InlineData("MembershipId")]
+    public async Task My_clients_refuses_malformed_non_worker_attestation(string malformed)
+    {
+        var access = new Access(assignedOnly: false);
+        var owner = Guid.NewGuid();
+        var settings = await BindMyClientsAsync(access.Organisation);
+        AttestOwner(settings, owner, access.Membership);
+        settings[$"MyClientsSyntheticScope:Organisations:0:NonWorkerOwner:{malformed}"] = "malformed";
+        await using var app = await Host(access, settings: settings, clock: new MyClientsClock(Handover));
+        using var http = Client(app, access.Organisation, owner.ToString("D"));
+        await ExpectNoMyClientsData(http, MyClientsPage, HttpStatusCode.ServiceUnavailable);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task My_clients_refuses_a_non_worker_attestation_if_any_projection_exists(bool softDeleted)
+    {
+        var access = new Access(assignedOnly: false);
+        var owner = Guid.NewGuid();
+        var id = await SeedMyClients(access.Organisation, (access.Membership, Handover.AddMinutes(-15), null));
+        if (softDeleted)
+        {
+            await UseMyClientsSeedAsync(access.Organisation, async (connection, tx) =>
+            {
+                await using var edit = new NpgsqlCommand("""
+                    UPDATE public."SocialWorkers" SET "Softdelete" = TRUE
+                    WHERE "OrganisationId" = @organisation AND "OrganisationMembershipId" = @membership
+                    """, connection, tx);
+                edit.Parameters.AddWithValue("organisation", access.Organisation);
+                edit.Parameters.AddWithValue("membership", access.Membership);
+                Assert.Equal(1, await edit.ExecuteNonQueryAsync());
+                return true;
+            });
+        }
+        var settings = await BindMyClientsAsync(access.Organisation);
+        AttestOwner(settings, owner, access.Membership);
+        await using var app = await Host(access, settings: settings, clock: new MyClientsClock(Handover));
+        using var http = Client(app, access.Organisation, owner.ToString("D"));
+        await ExpectNoMyClientsData(http, MyClientsPage, HttpStatusCode.ServiceUnavailable);
+        await ExpectNoMyClientsData(http, ContactsRoute(id), HttpStatusCode.ServiceUnavailable);
+        await ExpectNoMyClientsData(http, IdentityRoute(id), HttpStatusCode.ServiceUnavailable);
+    }
+
+    private static void AttestOwner(Dictionary<string, string?> settings, Guid subject, Guid membership)
+    {
+        settings["MyClientsSyntheticScope:Organisations:0:NonWorkerOwner:SubjectId"] = subject.ToString("D");
+        settings["MyClientsSyntheticScope:Organisations:0:NonWorkerOwner:MembershipId"] = membership.ToString("D");
+    }
+
     private static string ContactsRoute(int id) => $"/api/v1/beneficiaries/my-clients/{id}/contacts";
 
     private static async Task ExpectNoMyClientsData(HttpClient http, string path, HttpStatusCode expected)
