@@ -81,8 +81,9 @@ internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext data
     {
         var organisation = operation.OrganisationId;
         var expectedFingerprint = scope.Fingerprint(organisation);
-        if (scope.Database is null || expectedFingerprint is null || operation.MembershipId == Guid.Empty
-            || !await transaction.MatchesMyClientsFixtureAsync(scope.Database, scope.FixtureId, cancellationToken))
+        if (scope.Database is null || scope.DatabaseIdentity is null
+            || expectedFingerprint is null || operation.MembershipId == Guid.Empty
+            || !await transaction.MatchesMyClientsFixtureAsync(scope.Database, scope.DatabaseIdentity, cancellationToken))
             throw new TenantAccessException(AccessFailure.Unavailable);
 
         var actual = await transaction.ReadMyClientsFixtureFingerprintAsync(cancellationToken);

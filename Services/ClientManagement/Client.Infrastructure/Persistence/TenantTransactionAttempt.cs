@@ -163,7 +163,7 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
             IsolationLevel.RepeatableRead);
     }
 
-    internal async Task<bool> MatchesMyClientsFixtureAsync(string expectedDatabase, Guid fixtureId,
+    internal async Task<bool> MatchesMyClientsFixtureAsync(string expectedDatabase, string expectedDatabaseIdentity,
         CancellationToken cancellationToken)
     {
         var transaction = database.Database.CurrentTransaction?.GetDbTransaction();
@@ -181,10 +181,11 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
             SELECT pg_catalog.shobj_description(d.oid, 'pg_database')
             FROM pg_catalog.pg_database AS d
             WHERE d.datname = pg_catalog.current_database()
+                AND pg_catalog.pg_get_userbyid(d.datdba) = 'postgres'
             """;
         if (!attempt.Allows(marker)) return false;
         return await marker.ExecuteScalarAsync(cancellationToken) is string value
-            && string.Equals(value, $"zeka:my-clients:synthetic-utc:v1:{fixtureId:D}", StringComparison.Ordinal);
+            && string.Equals(value, expectedDatabaseIdentity, StringComparison.Ordinal);
     }
 
     internal async Task<string?> ReadMyClientsFixtureFingerprintAsync(CancellationToken cancellationToken)

@@ -17,6 +17,7 @@ namespace Infrastructure.IntegrationTests;
 public sealed partial class DossierLookupHttpTests
 {
     private const string MyClientsPage = "/api/v1/beneficiaries/my-clients/pages/1";
+    private const string InitializationSource = "d0e6d6756d3c0a38506472085fa885289cf58bbb";
     private static readonly DateTimeOffset Handover = new(2026, 9, 14, 14, 15, 0, TimeSpan.Zero);
 
     [Theory]
@@ -101,7 +102,7 @@ public sealed partial class DossierLookupHttpTests
         var admitted = await BindMyClientsAsync(access.Organisation);
         await using (var wrongMarker = await Host(access, settings: new Dictionary<string, string?>(admitted)
         {
-            ["MyClientsSyntheticScope:FixtureId"] = Guid.NewGuid().ToString("D")
+            ["MyClientsSyntheticScope:InitializationId"] = Guid.NewGuid().ToString("D")
         }, clock: clock))
         using (var http = Client(wrongMarker, access.Organisation))
         {
@@ -121,6 +122,23 @@ public sealed partial class DossierLookupHttpTests
         await ExpectNoMyClientsData(admittedHttp, MyClientsPage, HttpStatusCode.ServiceUnavailable);
         await ExpectNoMyClientsData(admittedHttp, ContactsRoute(id), HttpStatusCode.ServiceUnavailable);
         await ExpectNoMyClientsData(admittedHttp, IdentityRoute(id), HttpStatusCode.ServiceUnavailable);
+    }
+
+    [Fact]
+    public async Task My_clients_refuses_a_different_installer_source_on_the_same_database()
+    {
+        var access = new Access(assignedOnly: true);
+        var id = await SeedMyClients(access.Organisation, (access.Membership, Handover.AddMinutes(-15), null));
+        var admitted = await BindMyClientsAsync(access.Organisation);
+        var mismatched = new Dictionary<string, string?>(admitted)
+        {
+            ["MyClientsSyntheticScope:InitializationSource"] = new string('1', 40)
+        };
+        await using var app = await Host(access, settings: mismatched, clock: new MyClientsClock(Handover));
+        using var http = Client(app, access.Organisation);
+        await ExpectNoMyClientsData(http, MyClientsPage, HttpStatusCode.ServiceUnavailable);
+        await ExpectNoMyClientsData(http, ContactsRoute(id), HttpStatusCode.ServiceUnavailable);
+        await ExpectNoMyClientsData(http, IdentityRoute(id), HttpStatusCode.ServiceUnavailable);
     }
 
     [Fact]
@@ -302,12 +320,12 @@ public sealed partial class DossierLookupHttpTests
 
     private async Task<Dictionary<string, string?>> BindMyClientsAsync(Guid organisation, string dbZone = "Etc/UTC")
     {
-        var fixture = Guid.NewGuid();
+        var initializationId = Guid.NewGuid();
         var binding = await UseMyClientsSeedAsync(organisation, async (connection, tx) =>
         {
             using var quotedName = new NpgsqlCommandBuilder();
             await using var marker = new NpgsqlCommand(
-                $"COMMENT ON DATABASE {quotedName.QuoteIdentifier(connection.Database)} IS 'zeka:my-clients:synthetic-utc:v1:{fixture:D}'",
+                $"COMMENT ON DATABASE {quotedName.QuoteIdentifier(connection.Database)} IS 'zeka-m1-database/v1:{initializationId:D}:client:{InitializationSource}'",
                 connection, tx);
             await marker.ExecuteNonQueryAsync();
 
@@ -346,7 +364,8 @@ public sealed partial class DossierLookupHttpTests
                 Timezone = dbZone
             }.ConnectionString,
             ["MyClientsSyntheticScope:Database"] = binding.Database,
-            ["MyClientsSyntheticScope:FixtureId"] = fixture.ToString("D"),
+            ["MyClientsSyntheticScope:InitializationId"] = initializationId.ToString("D"),
+            ["MyClientsSyntheticScope:InitializationSource"] = InitializationSource,
             ["MyClientsSyntheticScope:Organisations:0:OrganisationId"] = organisation.ToString("D"),
             ["MyClientsSyntheticScope:Organisations:0:Fingerprint"] = binding.Hash
         };
