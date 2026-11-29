@@ -145,8 +145,20 @@ function Test-MyClientsApplicationCoverage(
     }
 
     . (Join-Path $Deployment 'my-clients/Start-MyClientsApplications.ps1') -FixtureId $fixtureId
-    Assert-ProtectedSettingsEntry $fixtureRoot $true
-    Assert-ProtectedSettingsEntry $settings $false
+    foreach ($entry in @(
+        @{ Name = 'fixture-directory'; Path = $fixtureRoot; Directory = $true }
+        @{ Name = 'settings-file'; Path = $settings; Directory = $false }
+    )) {
+        $acl = Get-Acl -LiteralPath $entry.Path
+        $sidType = [Security.Principal.SecurityIdentifier]
+        $ownerMatch = $acl.GetOwner($sidType) -eq $owner.User
+        $trusted = @($owner.User.Value, 'S-1-5-18')
+        $unexpectedAllow = @($acl.GetAccessRules($true, $true, $sidType) | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted
+        }).Count -gt 0
+        Write-Host "MY_CLIENTS_TEST_ACL entry=$($entry.Name) ownerMatch=$ownerMatch unexpectedAllow=$unexpectedAllow"
+        Assert-ProtectedSettingsEntry $entry.Path $entry.Directory
+    }
     $null = Assert-MyClientsCoverageRefusal 'MY_CLIENTS_SETTINGS_PATH_REJECTED' { Assert-ProtectedSettingsEntry $settings $true }
     Assert-MyClientsCoverage ((Get-FixtureSettingsMount $clientPath) -ceq $expectedMount -and
         (Get-ObservedClientMount $clientId) -ceq $expectedMount) 'read-only-client-settings-mount'
