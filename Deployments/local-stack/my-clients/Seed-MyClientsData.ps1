@@ -1,0 +1,339 @@
+#requires -Version 7.4
+[CmdletBinding()]
+param([Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{8}$')][string]$FixtureId)
+
+$ErrorActionPreference = 'Stop'
+$project = "zeka-my-clients-$FixtureId"
+$zone = "$FixtureId.my-clients.zeka-m1.test"
+$root = "D:\Workspace\ZekaLocal\$project"
+$network = $project + '_internal'
+$engine = '0b62f5ec-15d9-4e4b-a450-817d52378eef'
+$authDb = 'zeka_m1_auth'
+$clientDb = 'zeka_m1_client'
+$marker = "my-clients-$FixtureId"
+$helperImage = 'sha256:fa8b0f0ed2d19894c9d1dea4578bf6415b71f81d07f57b8b36ac81821fb07f05'
+$owner = [Security.Principal.WindowsIdentity]::GetCurrent()
+$publicReceiptPath = Join-Path $root 'synthetic-cohort.json'
+$utf8 = [Text.UTF8Encoding]::new($false)
+$stage = 'target'
+
+function Assert-PrivatePath([string]$Path, [switch]$Directory) {
+    if (![IO.Path]::IsPathFullyQualified($Path)) { throw 'MY_CLIENTS_PATH_OUTSIDE_FIXTURE' }
+    $absolute = [IO.Path]::GetFullPath($Path)
+    $prefix = $root + '\'
+    if (![string]::Equals($absolute,$root,[StringComparison]::OrdinalIgnoreCase) -and
+        !$absolute.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'MY_CLIENTS_PATH_OUTSIDE_FIXTURE'
+    }
+    $trusted = @($owner.User.Value,'S-1-5-18')
+    $current = [IO.Path]::GetPathRoot($absolute)
+    foreach ($component in [IO.Path]::GetRelativePath($current,$absolute).Split('\')) {
+        $current = Join-Path $current $component
+        $isRoot = [string]::Equals($current,$root,[StringComparison]::OrdinalIgnoreCase)
+        $isTarget = [string]::Equals($current,$absolute,[StringComparison]::OrdinalIgnoreCase)
+        $item = Get-Item -LiteralPath $current -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $item.PSIsContainer -ne (!$isTarget -or $Directory.IsPresent)) {
+            throw 'MY_CLIENTS_PRIVATE_PATH_REJECTED'
+        }
+        if ($isRoot -or $current.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+            $acl = Get-Acl -LiteralPath $current
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $owner.User -or
+                ($isRoot -and !$acl.AreAccessRulesProtected) -or
+                @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {
+                    $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted
+                }).Count -gt 0) { throw 'MY_CLIENTS_PRIVATE_PATH_REJECTED' }
+        }
+    }
+}
+function Write-NewPrivateFile([string]$Path,[string]$Value) {
+    Assert-PrivatePath (Split-Path $Path -Parent) -Directory
+    $bytes = $utf8.GetBytes($Value)
+    try {
+        $stream = [IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length) }
+        finally { $stream.Dispose() }
+    } finally { [Security.Cryptography.CryptographicOperations]::ZeroMemory($bytes) }
+    Assert-PrivatePath $Path
+}
+function Read-Scanned([string]$Path) {
+    $probe = @(sonar analyze secrets $Path 2>&1) | Out-String
+    if ($LASTEXITCODE -ne 0 -or $probe -notmatch 'No secrets found') { throw 'MY_CLIENTS_SOURCE_SCAN_REJECTED' }
+    return [IO.File]::ReadAllText($Path)
+}
+function Read-PrivateJson([string]$Path) {
+    Assert-PrivatePath $Path
+    return ConvertFrom-Json -AsHashtable -InputObject ([IO.File]::ReadAllText($Path))
+}
+function Confirm-Guid([string]$Value) {
+    $id = [guid]::Empty
+    if (![guid]::TryParseExact($Value,'D',[ref]$id) -or $id -eq [guid]::Empty) { throw 'MY_CLIENTS_GUID_REJECTED' }
+    return $id.ToString('D')
+}
+function Invoke-LocalDocker([string[]]$Arguments) {
+    $output = @(& docker --context default @Arguments 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw "MY_CLIENTS_DOCKER_$($Arguments[0].ToUpperInvariant()) (native $LASTEXITCODE)" }
+    return $output
+}
+function Confirm-DatabaseTarget {
+    if ((docker context show) -cne 'default' -or $LASTEXITCODE -ne 0 -or
+        (Invoke-LocalDocker @('context','inspect','default','--format','{{.Endpoints.docker.Host}}')) -cne
+            'npipe:////./pipe/docker_engine' -or
+        (Invoke-LocalDocker @('info','--format','{{.ID}}')) -cne $engine) {
+        throw 'MY_CLIENTS_WORKSTATION_REJECTED'
+    }
+    if ((Invoke-LocalDocker @('network','inspect',$network,'--format','{{.Id}}|{{.Internal}}|{{index .Labels "com.diliwo.zeka.my-clients"}}')) -cne
+        "$($state.internalNetworkId)|true|$FixtureId") { throw 'MY_CLIENTS_DATABASE_NETWORK_REJECTED' }
+    $name = "$project-postgres-1"
+    $pgImage = 'sha256:07f76768a0c956d6e9bddbcdb3c2be7fd9fd45ee6174a26873f8219fccbad65d'
+    $format = '{{.Id}}|{{.Image}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Health.Status}}|{{len .HostConfig.PortBindings}}|{{len .NetworkSettings.Networks}}|{{range .NetworkSettings.Networks}}{{.NetworkID}}{{end}}'
+    $line = Invoke-LocalDocker @('container','inspect',$name,'--format',$format)
+    if ($line -cnotmatch ('^' + $shortId + '[0-9a-f]{52}\|' + [regex]::Escape("$pgImage|$project|postgres|healthy|0|1|$($state.internalNetworkId)") + '$')) {
+        throw 'MY_CLIENTS_DATABASE_CONTAINER_REJECTED'
+    }
+    $target = ($line -split '\|',2)[0]
+    $volume = $project + '_postgres_data'
+    $volumeFormat = '{{.Name}}|{{.Driver}}|{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}'
+    if ((Invoke-LocalDocker @('volume','inspect',$volume,'--format',$volumeFormat)) -cne "$volume|local|$project|postgres_data") {
+        throw 'MY_CLIENTS_DATABASE_VOLUME_REJECTED'
+    }
+    $mountFormat = '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}|{{.Destination}}|{{.RW}}{{println}}{{end}}{{end}}'
+    if ((Invoke-LocalDocker @('container','inspect',$target,'--format',$mountFormat) | Join-String -Separator '').Trim() -cne
+        "$volume|/var/lib/postgresql/data|true") { throw 'MY_CLIENTS_DATABASE_MOUNT_REJECTED' }
+
+    $control = @(Invoke-LocalDocker @('exec','--env','LC_ALL=C',$target,'sh','-eu','-c',
+        'cat /var/lib/postgresql/data/PG_VERSION; exec pg_controldata /var/lib/postgresql/data'))
+    $identifiers = [regex]::Matches(($control -join [char]10),'(?m)^Database system identifier:[ \t]+([0-9]{1,20})[ \t]*$')
+    if ($control.Count -lt 2 -or $control[0] -cne '17' -or $identifiers.Count -ne 1 -or
+        $identifiers[0].Groups[1].Value -cne $clusterId) { throw 'MY_CLIENTS_DATABASE_CONTROL_IDENTITY_REJECTED' }
+    return $target
+}
+function Read-RolePassword([string]$Service,[string]$ConnectionKey,[string]$Database,[string]$Role) {
+    $settings = Read-PrivateJson (Join-Path $root "database\$Service\database.LocalStack.json")
+    $connection = [Data.Common.DbConnectionStringBuilder]::new()
+    $connection.psbase.ConnectionString = $settings.ConnectionStrings[$ConnectionKey]
+    $value = [string]$connection['Password']
+    if ($connection['Host'] -cne 'postgres' -or [int]$connection['Port'] -ne 5432 -or
+        $connection['Database'] -cne $Database -or $connection['Username'] -cne $Role -or
+        $value -cnotmatch '^[A-F0-9]{64}$') { throw 'MY_CLIENTS_DATABASE_DELIVERY_REJECTED' }
+    return $value
+}
+function Invoke-FixtureSql([string]$Database,[string]$Role,[string]$Credential,[string]$Sql,[switch]$ReadOnly) {
+    $target = Confirm-DatabaseTarget
+    $service = switch -CaseSensitive ($Database) {
+        'zeka_m1_auth' { 'auth' }
+        'zeka_m1_client' { 'client' }
+        default { throw 'MY_CLIENTS_DATABASE_NAME_REJECTED' }
+    }
+    $expectedIdentity = "zeka-m1-database/v1:$($proof):$($service):$installerSource"
+    $authorityGuard = if ($Role -ceq 'postgres') {
+        'NOT rolsuper OR (SELECT system_identifier::text FROM pg_control_system()) <> ''__CLUSTER__'''
+    } else {
+        'NOT rolcanlogin OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication'
+    }
+    $guard = @'
+DO $guard$
+BEGIN
+    IF current_database() <> '__DATABASE__' OR session_user <> '__ROLE__' OR current_user <> '__ROLE__'
+       OR inet_server_addr() <> inet '127.0.0.1' OR inet_server_port() <> 5432
+       OR current_setting('server_version_num')::int NOT BETWEEN 170000 AND 179999
+       OR pg_catalog.shobj_description((SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()),
+            'pg_database') IS DISTINCT FROM '__DB_IDENTITY__'
+       OR EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = current_user AND (__AUTHORITY__))
+    THEN
+        RAISE SQLSTATE 'P5301' USING MESSAGE = 'Synthetic authority boundary rejected';
+    END IF;
+END
+$guard$;
+'@
+    $guard = $guard.Replace('__DATABASE__',$Database).Replace('__ROLE__',$Role).
+        Replace('__AUTHORITY__',$authorityGuard).Replace('__CLUSTER__',$clusterId).Replace('__DB_IDENTITY__',$expectedIdentity)
+    $begin = if ($ReadOnly) { 'BEGIN READ ONLY;' } else { 'BEGIN;' }
+    $stdin = $Credential + [char]10 + $begin + [char]10 + $guard + [char]10 + $Sql + [char]10 + 'COMMIT;' + [char]10
+    $launcher = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -X -w -h 127.0.0.1 -p 5432 -U "$1" -d "$2" -Atq -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate'
+    try {
+        $output = @($stdin | & docker --context default exec -i $target sh -eu -c $launcher my-clients $Role $Database 2>&1)
+        $native = $LASTEXITCODE
+        if ($native -ne 0) {
+            $codes = @([regex]::Matches(($output | Out-String),'(?m)^(?:ERROR|FATAL|PANIC):\s*([A-Z0-9]{5})\s*$') |
+                ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+            throw "MY_CLIENTS_PG_FAILED (native $native, SQLSTATE $($codes -join ','))"
+        }
+        $result = @($output | Where-Object { $_ -is [string] -and $_.StartsWith('{') })
+        if ($result.Count -ne 1) { throw 'MY_CLIENTS_PG_RESULT_REJECTED' }
+        return ConvertFrom-Json -AsHashtable -InputObject $result[0]
+    } finally {
+        $stdin = $Credential = $output = $null
+    }
+}
+function Invoke-GenuineEnrollment([string]$Directory) {
+    $template = Join-Path (Split-Path $PSScriptRoot -Parent) 'beneficiary-lookup\Enroll-BeneficiaryLookupSyntheticAccounts.cjs'
+    $source = (Read-Scanned $template).Replace('mvp02.zeka-m1.test',$zone).Replace('24446','24447').
+        Replace('http://127.0.0.1:18025','http://mailpit:8025').Replace('mvp02','my-clients').
+        Replace('MVP02 Fixture','My Clients Fixture').Replace('MVP02 synthetic','My Clients synthetic').
+        Replace("['ownerA', 'ownerB', 'assigned']","['ownerA', 'ownerB', 'assigned', 'other']").
+        Replace('(i === 2 || validGuid(account.idempotencyKey))','(i >= 2 || validGuid(account.idempotencyKey))')
+    $source = [regex]::Replace($source,'(?m)^\s*options\.lookup = .*?127\.0\.0\.1.*?;\r?$','')
+    if ($source.Contains('options.lookup') -or !$source.Contains("const mailpit = 'http://mailpit:8025'") -or
+        !$source.Contains("'assigned', 'other'") -or !$source.Contains("https://app.$($zone):24447")) {
+        throw 'MY_CLIENTS_ENROLLMENT_PROFILE_REJECTED'
+    }
+    $enrollmentRoot = Split-Path $Directory -Parent
+    Assert-PrivatePath $root -Directory
+    if (!(Get-Item -LiteralPath $enrollmentRoot -Force -ErrorAction SilentlyContinue)) {
+        [IO.Directory]::CreateDirectory($enrollmentRoot) | Out-Null
+    }
+    Assert-PrivatePath $enrollmentRoot -Directory
+    if (Get-Item -LiteralPath $Directory -Force -ErrorAction SilentlyContinue) { throw 'MY_CLIENTS_ENROLLMENT_ALREADY_EXISTS' }
+    [IO.Directory]::CreateDirectory($Directory) | Out-Null
+    Assert-PrivatePath $Directory -Directory
+    $tlsDir = Join-Path $Directory 'tls'
+    [IO.Directory]::CreateDirectory($tlsDir) | Out-Null
+    Assert-PrivatePath $tlsDir -Directory
+    $ca = Join-Path $root 'tls\ca.pem'
+    Assert-PrivatePath $ca
+    [IO.File]::Copy($ca,(Join-Path $tlsDir 'ca.pem'),$false)
+    $runner = Join-Path $Directory 'enroll.cjs'
+    Write-NewPrivateFile $runner $source
+    $null = Read-Scanned $runner
+    $null = Invoke-LocalDocker @('run','--pull','never','--name',"$project-enrollment",
+        '--label',"com.diliwo.zeka.my-clients=$FixtureId",'--network',$network,'--read-only','--cap-drop','ALL',
+        '--security-opt','no-new-privileges=true','--log-driver','none','--tmpfs','/tmp:rw,nosuid,nodev,size=64m',
+        '--mount',"type=bind,src=$Directory,dst=/work/$project", '--user','0:0',
+        $helperImage,'node',"/work/$project/enroll.cjs","/work/$project")
+}
+
+try {
+    Assert-PrivatePath $root -Directory
+    if ($owner.Name -ine 'DILI_LP\herve' -or (Test-Path -LiteralPath $publicReceiptPath)) {
+        throw 'MY_CLIENTS_FRESH_FIXTURE_REQUIRED'
+    }
+    $statePath = Join-Path $root 'infrastructure.json'
+    Assert-PrivatePath $statePath
+    $state = ConvertFrom-Json -AsHashtable -InputObject (Read-Scanned $statePath)
+    if ($state.project -cne $project -or $state.fixtureId -cne $FixtureId -or
+        $state.engineId -cne $engine -or $state.internalNetwork -cne $network -or
+        $state.internalNetworkId -cnotmatch '^[a-f0-9]{64}$') { throw 'MY_CLIENTS_STATE_REJECTED' }
+    $proof = Confirm-Guid $state.initialisationId
+    $rows = @($state.containers | Where-Object { ($_ -split '\|',4)[1] -ceq "$project-postgres-1" })
+    if ($rows.Count -ne 1) { throw 'MY_CLIENTS_DATABASE_RECEIPT_REJECTED' }
+    $shortId = ($rows[0] -split '\|',2)[0]
+    if ($shortId -cnotmatch '^[a-f0-9]{12}$') { throw 'MY_CLIENTS_DATABASE_RECEIPT_REJECTED' }
+    $authReceiptPath = Join-Path $root 'database\auth\results\result.json'
+    $clientReceiptPath = Join-Path $root 'database\client\results\result.json'
+    foreach ($path in @($authReceiptPath,$clientReceiptPath)) { Assert-PrivatePath $path }
+    $authReceipt = ConvertFrom-Json -AsHashtable -InputObject (Read-Scanned $authReceiptPath)
+    $clientReceipt = ConvertFrom-Json -AsHashtable -InputObject (Read-Scanned $clientReceiptPath)
+    $clusterId = [string]$clientReceipt.clusterId
+    $installerSource = [string]$clientReceipt.sourceCommit
+    if ($clusterId -cnotmatch '^[0-9]{1,20}$' -or $authReceipt.clusterId -cne $clusterId -or
+        $installerSource -cnotmatch '^[a-f0-9]{40}$' -or $authReceipt.sourceCommit -cne $installerSource -or
+        $authReceipt.initializationId -cne $proof -or $clientReceipt.initializationId -cne $proof -or
+        $authReceipt.status -cne 'INITIALIZED' -or $clientReceipt.status -cne 'INITIALIZED' -or
+        $authReceipt.service -cne 'auth' -or $clientReceipt.service -cne 'client' -or
+        $authReceipt.database -cne $authDb -or $clientReceipt.database -cne $clientDb) {
+        throw 'MY_CLIENTS_SETUP_RECEIPTS_REJECTED'
+    }
+    $null = Confirm-DatabaseTarget
+    $settingsPath = Join-Path $root 'settings\client.json'
+    $clientSettings = Read-PrivateJson $settingsPath
+    if ($clientSettings.Contains('MyClientsSyntheticScope')) { throw 'MY_CLIENTS_RUNTIME_ALREADY_ADMITTED' }
+    $authPassword = Read-RolePassword 'auth' 'Default' $authDb 'zeka_auth_runtime'
+    $clientPassword = Read-RolePassword 'client' 'ClientApiConnection' $clientDb 'zeka_client_runtime'
+    $adminPath = Join-Path $root 'postgres-admin'
+    Assert-PrivatePath $adminPath
+    $adminPassword = [IO.File]::ReadAllText($adminPath)
+    if ($adminPassword -cnotmatch '^[A-F0-9]{64}$') { throw 'MY_CLIENTS_ADMIN_IDENTITY_REJECTED' }
+
+    $targetProbe = "SELECT json_build_object('admitted', true);"
+    if (!(Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authPassword $targetProbe -ReadOnly).admitted -or
+        !(Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientPassword $targetProbe -ReadOnly).admitted) {
+        throw 'MY_CLIENTS_DATABASE_BINDING_REJECTED'
+    }
+
+    $stage = 'enrollment'
+    $directory = Join-Path (Join-Path $root 'enrollment') $project
+    Invoke-GenuineEnrollment $directory
+    $bindings = Read-PrivateJson (Join-Path $directory 'synthetic-auth-bindings.json')
+    if ($bindings.project -cne $project) { throw 'MY_CLIENTS_ENROLLMENT_PROJECT_REJECTED' }
+    $orgA = Confirm-Guid $bindings.ownerA.organisationId
+    $orgB = Confirm-Guid $bindings.ownerB.organisationId
+    $ownerA = Confirm-Guid $bindings.ownerA.subjectId
+    $ownerB = Confirm-Guid $bindings.ownerB.subjectId
+    $assigned = Confirm-Guid $bindings.assigned.subjectId
+    $other = Confirm-Guid $bindings.other.subjectId
+    $memberB = Confirm-Guid $bindings.ownerB.membershipId
+    if (@($orgA,$orgB,$ownerA,$ownerB,$assigned,$other,$memberB | Select-Object -Unique).Count -ne 7) {
+        throw 'MY_CLIENTS_ENROLLMENT_IDENTITIES_NOT_DISTINCT'
+    }
+    'MY_CLIENTS_GENUINE_SYNTHETIC_IDENTITIES_READY'
+
+    $stage = 'memberships'
+    $membershipTemplate = Read-Scanned (Join-Path $PSScriptRoot 'seed-auth-memberships.sql')
+    $memberships = @{}
+    foreach ($person in @('assigned','other')) {
+        $subject = if ($person -ceq 'assigned') { $assigned } else { $other }
+        $sql = $membershipTemplate.Replace('__ORGANISATION__',$orgA).Replace('__OWNER__',$ownerA).
+            Replace('__SUBJECT__',$subject).Replace('__ROLE_UPPER__',$person.ToUpperInvariant()).
+            Replace('__FIXTURE_UPPER__',$FixtureId.ToUpperInvariant())
+        $created = Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authPassword $sql
+        $memberships[$person] = Confirm-Guid $created.membershipId
+    }
+
+    $stage = 'assignment-fixture'
+    $clientTemplate = Read-Scanned (Join-Path $PSScriptRoot 'seed-client-assignments.sql')
+    $configuration = [ordered]@{
+        Database=$clientDb; InitializationId=$proof; InitializationSource=$installerSource; Organisations=@()
+    }
+    $tenantA = $null
+    foreach ($organisationId in @($orgA,$orgB)) {
+        $alpha = $organisationId -ceq $orgA
+        $primary = if ($alpha) { $memberships.assigned } else { $memberB }
+        $secondary = if ($alpha) { $memberships.other } else { $memberB }
+        $sql = $clientTemplate.Replace('__ORGANISATION__',$organisationId).Replace('__PRIMARY__',$primary).
+            Replace('__SECONDARY__',$secondary).Replace('__IS_ALPHA__',$alpha.ToString().ToLowerInvariant()).
+            Replace('__MARKER__',$marker)
+        $seeded = Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientPassword $sql
+        if ($seeded.fingerprint -cnotmatch '^[a-f0-9]{64}$' -or
+            ($alpha -and ($seeded.clients -ne 6 -or $seeded.workers -ne 2 -or $seeded.cases -ne 8)) -or
+            (!$alpha -and ($seeded.clients -ne 1 -or $seeded.workers -ne 1 -or $seeded.cases -ne 1))) {
+            throw 'MY_CLIENTS_ASSIGNMENT_IDENTITY_REJECTED'
+        }
+        $configuration.Organisations += [ordered]@{OrganisationId=$organisationId; Fingerprint=$seeded.fingerprint}
+        if ($alpha) { $tenantA = $seeded }
+    }
+
+    $stage = 'seal'
+    $seal = (Read-Scanned (Join-Path $PSScriptRoot 'seal-client-cohort.sql')).
+        Replace('__ORG_A__',$orgA).Replace('__ORG_B__',$orgB).Replace('__MARKER__',$marker)
+    $sealed = Invoke-FixtureSql $clientDb 'postgres' $adminPassword $seal -ReadOnly
+    if (!$sealed.admitted) { throw 'MY_CLIENTS_DATABASE_SEAL_REJECTED' }
+    $clientSettings.MyClientsSyntheticScope = $configuration
+    $pendingSettings = Join-Path $root 'settings\client.my-clients-pending'
+    Write-NewPrivateFile $pendingSettings ($clientSettings | ConvertTo-Json -Depth 16)
+    Assert-PrivatePath $settingsPath
+    [IO.File]::Move($pendingSettings,$settingsPath,$true)
+    Assert-PrivatePath $settingsPath
+
+    $report = [ordered]@{
+        project=$project
+        clients=7; workers=3; cases=9
+        appOrigin="https://app.$($zone):24447"
+        apiOrigin="https://app.$($zone):24447"
+        organisation=[ordered]@{id=$orgA; name=$bindings.ownerA.name}
+        rows=@($tenantA.expectedVisible)
+        contactTarget=[ordered]@{
+            id=$tenantA.contactTargetId; visibleText='Fixture row 42, 1000 Example'; optionalMissing='Non renseigné'
+        }
+    }
+    Write-NewPrivateFile $publicReceiptPath ($report | ConvertTo-Json -Depth 12)
+    'MY_CLIENTS_SYNTHETIC_COHORT_SEALED'
+} catch {
+    $safe = if ($_.Exception.Message -match '^MY_CLIENTS_[A-Z_]+(?: \(native [0-9]+(?:, SQLSTATE [A-Z0-9,]*)?\))?$') {
+        $_.Exception.Message
+    } else { 'MY_CLIENTS_UNEXPECTED_FIXTURE_FAILURE' }
+    Write-Error "$stage $safe" -ErrorAction Continue
+    exit 1
+} finally {
+    $authPassword = $clientPassword = $adminPassword = $clientSettings = $null
+}
