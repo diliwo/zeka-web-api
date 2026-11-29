@@ -22,8 +22,21 @@ function Test-Mvp02Databases([string]$SourceRoot, [string]$PrivateRoot) {
         }
     }
 
+    function Set-SeedInputOwner([string]$Path) {
+        # Elevated Windows runners can default new input ownership to Administrators.
+        # Keep the inherited DACL and explicitly match the principal the seeder admits.
+        $acl = Get-Acl -LiteralPath $Path
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $owner.Value) {
+            $acl.SetOwner($owner)
+            Set-Acl -LiteralPath $Path -AclObject $acl
+        }
+        $actual = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier])
+        Require-SeedCondition ($actual.Value -ceq $owner.Value) 'MVP02_TEST_FIXTURE_OWNER_MISMATCH'
+    }
+
     function Write-SeedJson([string]$Path, $Value) {
         [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 10 -Compress))
+        Set-SeedInputOwner $Path
     }
 
     function New-SeedFixture([string]$Mode) {
@@ -62,9 +75,13 @@ function Test-Mvp02Databases([string]$SourceRoot, [string]$PrivateRoot) {
         }
         Write-SeedJson (Join-Path $test.Root 'infrastructure.json') $receipt
 
+        $databaseRoot = Join-Path $test.Root 'database'
+        [IO.Directory]::CreateDirectory($databaseRoot) | Out-Null
+        Set-SeedInputOwner $databaseRoot
         foreach ($service in 'auth', 'client') {
-            $directory = Join-Path $test.Root "database/$service"
+            $directory = Join-Path $databaseRoot $service
             [IO.Directory]::CreateDirectory($directory) | Out-Null
+            Set-SeedInputOwner $directory
             $key = if ($service -eq 'auth') { 'Default' } else { 'ClientApiConnection' }
             $role = if ($Mode -eq 'wrong-role') { 'wrong_role' } else { "zeka_$($service)_runtime" }
             $value = if ($Mode -eq 'short-credential') { 'fixture' } else { $credential }
@@ -219,7 +236,11 @@ function Test-Mvp02Databases([string]$SourceRoot, [string]$PrivateRoot) {
         catch { $caught = $_.Exception.Message }
         if ($test.Fault) { throw $test.Fault }
         if ($Expected) {
-            Require-SeedCondition ($caught -ceq '' -and ($output -join '|') -ceq $Expected) "MVP02_TEST_EXPECTED_SUCCESS_$Mode"
+            $stage = if (!$caught) { 'none' }
+            elseif ($caught -cmatch '^MVP02 synthetic seed stopped at (target|runtime-roles|enroll|auth-bindings|assigned-revocation-witness|auth-membership|client-alpha|client-beta|verify-and-record)\b') { $Matches[1] }
+            else { 'outside-guard' }
+            $failureCode = "MVP02_TEST_EXPECTED_SUCCESS_$Mode (stage $stage, SQL calls $($test.Sql))"
+            Require-SeedCondition ($caught -ceq '' -and ($output -join '|') -ceq $Expected) $failureCode
         } else {
             Require-SeedCondition ($caught -ceq $Failure -and $output.Count -eq 0) "MVP02_TEST_EXPECTED_REFUSAL_$Mode"
             Require-SeedCondition (($Mode -in ($revocationModes + @('wrong-assigned-org','invalid-browser','complete-already')) -or

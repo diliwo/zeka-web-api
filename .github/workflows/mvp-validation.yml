@@ -1102,31 +1102,6 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $directory 'source-revision.txt'), $actualHead, [Text.UTF8Encoding]::new($false))
           Write-Output 'Existing synthetic owner/worker/TLS/diagnostic cases executed under real line collection; runtime/provider and database initialization remain NOT_RUN.'
 
-      - name: Execute MVP02 fixture tests and collect actual PowerShell lines
-        shell: pwsh
-        env:
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
-          SONARQUBE_CLI_SERVER: https://sonarcloud.io
-          SONARQUBE_CLI_ORG: ${{ vars.SONAR_ORGANIZATION }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $head = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $head -cne $env:EXPECTED_HEAD) { throw 'MVP02_COVERAGE_HEAD_MISMATCH' }
-          foreach ($name in @('SONAR_TOKEN','SONARQUBE_CLI_TOKEN')) {
-              if ([Environment]::GetEnvironmentVariable($name,'Process')) { throw 'MVP02_COVERAGE_TOKEN_ENVIRONMENT_REJECTED' }
-          }
-          & ./Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-Mvp02Coverage.ps1 -Directory (Join-Path $env:RUNNER_TEMP 'zeka-mvp02-coverage')
-
-      - name: Retain executed MVP02 coverage and source identities
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: mvp02-powershell-coverage
-          path: |
-            ${{ runner.temp }}/zeka-mvp02-coverage/mvp02-coverage.xml
-            ${{ runner.temp }}/zeka-mvp02-coverage/mvp02-source.json
-          if-no-files-found: error
-          retention-days: 14
-
       - name: Prove owner admission with synthetic facts only
         shell: pwsh
         run: |
@@ -1167,6 +1142,31 @@ jobs:
             ${{ runner.temp }}/zeka-powershell-coverage/launcher-proof.json
             ${{ runner.temp }}/zeka-powershell-coverage/launcher-result.json
             ${{ runner.temp }}/zeka-powershell-coverage/native-result.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Execute MVP02 fixture tests and collect actual PowerShell lines
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          SONARQUBE_CLI_SERVER: https://sonarcloud.io
+          SONARQUBE_CLI_ORG: ${{ vars.SONAR_ORGANIZATION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:EXPECTED_HEAD) { throw 'MVP02_COVERAGE_HEAD_MISMATCH' }
+          foreach ($name in @('SONAR_TOKEN','SONARQUBE_CLI_TOKEN')) {
+              if ([Environment]::GetEnvironmentVariable($name,'Process')) { throw 'MVP02_COVERAGE_TOKEN_ENVIRONMENT_REJECTED' }
+          }
+          & ./Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-Mvp02Coverage.ps1 -Directory (Join-Path $env:RUNNER_TEMP 'zeka-mvp02-coverage')
+
+      - name: Retain executed MVP02 coverage and source identities
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mvp02-powershell-coverage
+          path: |
+            ${{ runner.temp }}/zeka-mvp02-coverage/mvp02-coverage.xml
+            ${{ runner.temp }}/zeka-mvp02-coverage/mvp02-source.json
           if-no-files-found: error
           retention-days: 14
 
