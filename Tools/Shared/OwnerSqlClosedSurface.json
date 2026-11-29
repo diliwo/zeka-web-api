@@ -97,6 +97,58 @@
     "Tools/Zeka.DbMigrate/AuthOnboarding/organisation-owner-index-migration.sql": {
       "sha256": "8b2b5ad1ac51c7d0038e127b75791324c11bf4a76c699524b31feee084249400",
       "classification": "reviewed-orchestration-support"
+    },
+    "Deployments/local-stack/beneficiary-lookup/Configure-BeneficiaryLookupApplications.ps1": {
+      "sha256": "acdfa7488e7f15a2b7339416a36731c0f2d556d958cf4859e7ceb6d99e7bd6d5",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Deployments/local-stack/beneficiary-lookup/Initialize-BeneficiaryLookupDatabases.ps1": {
+      "sha256": "faf80e7e3b3cc7991f0a7da781936002655abfaa5079f158449fc18d6f4694fe",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Deployments/local-stack/beneficiary-lookup/New-BeneficiaryLookupTls.ps1": {
+      "sha256": "732d2ca283b74f5cd6cb91690c85cdfeb48673727121e739015c996866a6aa94",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Deployments/local-stack/beneficiary-lookup/Seed-BeneficiaryLookupData.ps1": {
+      "sha256": "ba37201d554852258f9891ea8bec0252766ecda6ada0c64ece206358ddebb23a",
+      "classification": "separate-lifecycle-fixture-sql"
+    },
+    "Deployments/local-stack/beneficiary-lookup/Start-BeneficiaryLookupApplications.ps1": {
+      "sha256": "ac958335f632d33a4b5084ab22a7918ae8ec5b15b70264d89eb67123230356c2",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Deployments/local-stack/beneficiary-lookup/Start-BeneficiaryLookupInfrastructure.ps1": {
+      "sha256": "6771955d02cb162933d79e17449da68edb0c2d9c63fd5c650eb0630d54a1c46f",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Deployments/local-stack/my-clients/New-MyClientsFixture.ps1": {
+      "sha256": "6abd147884aae8accb81fb5bcf604fa3c30325a82912080598d62c2aeb111911",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Deployments/local-stack/my-clients/Seed-MyClientsData.ps1": {
+      "sha256": "9bcf789c6f22134cf8fcd1984781b0e25e753925b5bd5fd429bb98e9ec926205",
+      "classification": "separate-lifecycle-fixture-sql"
+    },
+    "Deployments/local-stack/my-clients/Start-MyClientsApplications.ps1": {
+      "sha256": "5b2e9362522ea16fd8d7144becbd1b517704de5bc71e58d0c891ca904653b68f",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Deployments/local-stack/my-clients/read-client-cohort.sql": {
+      "sha256": "506c68a430a13045b2f343cb452e21700fe335f49da14c4afbb4e5fa6268ef00",
+      "classification": "separate-lifecycle-fixture-sql"
+    },
+    "Deployments/local-stack/my-clients/seal-client-cohort.sql": {
+      "sha256": "e02cb84aa81bc09e7746fc380a7739aad760e1171c81ec51f9bb4804bf0e09cb",
+      "classification": "separate-lifecycle-fixture-sql"
+    },
+    "Deployments/local-stack/my-clients/seed-auth-memberships.sql": {
+      "sha256": "1e6c45ed4b41140eaa79f0e97aa8fecea197e55cc3dad02db7e27c4883405507",
+      "classification": "separate-lifecycle-fixture-sql"
+    },
+    "Deployments/local-stack/my-clients/seed-client-assignments.sql": {
+      "sha256": "646fa22e5e9debc05fd4c83d09198e11a07dc6acaa27422b621b782620927275",
+      "classification": "separate-lifecycle-fixture-sql"
     }
   }
 }
