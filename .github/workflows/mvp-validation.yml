@@ -1145,6 +1145,31 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Execute MVP02 fixture tests and collect actual PowerShell lines
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          SONARQUBE_CLI_SERVER: https://sonarcloud.io
+          SONARQUBE_CLI_ORG: ${{ vars.SONAR_ORGANIZATION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:EXPECTED_HEAD) { throw 'MVP02_COVERAGE_HEAD_MISMATCH' }
+          foreach ($name in @('SONAR_TOKEN','SONARQUBE_CLI_TOKEN')) {
+              if ([Environment]::GetEnvironmentVariable($name,'Process')) { throw 'MVP02_COVERAGE_TOKEN_ENVIRONMENT_REJECTED' }
+          }
+          & ./Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1 -Directory (Join-Path $env:RUNNER_TEMP 'zeka-beneficiary-lookup-coverage')
+
+      - name: Retain executed MVP02 coverage and source identities
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: beneficiary-lookup-powershell-coverage
+          path: |
+            ${{ runner.temp }}/zeka-beneficiary-lookup-coverage/beneficiary-lookup-coverage.xml
+            ${{ runner.temp }}/zeka-beneficiary-lookup-coverage/beneficiary-lookup-source.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Remove only the ephemeral runner source-admission credential
         if: ${{ always() }}
         shell: pwsh
@@ -1276,6 +1301,86 @@ jobs:
           print("Verified 677 synthetic checks and nine MAIN sources; TLS runtime, worker runtime/provider/adoption, behavioral RLS and database initialization remain NOT_RUN.")
           PY
 
+      - name: Download same-run execution-derived MVP02 coverage
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: beneficiary-lookup-powershell-coverage
+          path: TestResults/beneficiary-lookup-coverage
+
+      - name: Verify exact MVP02 script bytes and executed coverage
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          directory = Path("TestResults/beneficiary-lookup-coverage")
+          report = directory / "beneficiary-lookup-coverage.xml"
+          receipt = directory / "beneficiary-lookup-source.json"
+          expected = {
+              f"Deployments/local-stack/beneficiary-lookup/{name}.ps1" for name in (
+                  "Configure-BeneficiaryLookupApplications", "Initialize-BeneficiaryLookupDatabases", "New-BeneficiaryLookupTls",
+                  "Seed-BeneficiaryLookupData", "Start-BeneficiaryLookupApplications", "Start-BeneficiaryLookupInfrastructure"
+              )
+          }
+          if set(directory.iterdir()) != {report, receipt} or report.stat().st_size > 1_000_000 or receipt.stat().st_size > 8_000:
+              raise SystemExit("Unexpected MVP02 coverage artifact members or sizes.")
+          manifest = json.loads(receipt.read_text(encoding="utf-8"))
+          if set(manifest) != {"revision", "sources"} or manifest["revision"] != os.environ["EXPECTED_HEAD"]:
+              raise SystemExit("MVP02 coverage revision mismatch.")
+          hashes = {}
+          for row in manifest["sources"]:
+              if set(row) != {"path", "sha256"} or row["path"] in hashes or row["path"] not in expected:
+                  raise SystemExit("Unexpected MVP02 source identity.")
+              hashes[row["path"]] = row["sha256"]
+          if set(hashes) != expected or any(hashlib.sha256(Path(path).read_bytes()).hexdigest() != value for path, value in hashes.items()):
+              raise SystemExit("MVP02 coverage source bytes mismatch.")
+
+          coverage = ET.parse(report).getroot()
+          if coverage.tag != "coverage" or coverage.attrib != {"version": "1"}:
+              raise SystemExit("Unsupported MVP02 coverage XML.")
+          seen = set()
+          for file in coverage:
+              path = file.get("path")
+              if file.tag != "file" or set(file.attrib) != {"path"} or path not in expected - seen:
+                  raise SystemExit("Unexpected MVP02 coverage path.")
+              seen.add(path)
+              count = len(Path(path).read_text(encoding="utf-8-sig").splitlines())
+              lines = {}
+              for line in file:
+                  if line.tag != "lineToCover" or set(line.attrib) != {"lineNumber", "covered"} or line.get("covered") not in {"true", "false"}:
+                      raise SystemExit("Unexpected MVP02 coverage line.")
+                  number = int(line.get("lineNumber"))
+                  if number in lines or not 1 <= number <= count:
+                      raise SystemExit("Duplicate or out-of-range MVP02 coverage line.")
+                  lines[number] = line.get("covered")
+              if "true" not in lines.values():
+                  raise SystemExit(f"No actually executed lines for {path}.")
+              print(f"{path}: {list(lines.values()).count('true')}/{len(lines)} executed")
+          if seen != expected:
+              raise SystemExit("Incomplete MVP02 coverage inventory.")
+          PY
+
+      - name: Install pinned Node for the MVP02 enrollment tests
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.12.0
+
+      - name: Run MVP02 enrollment tests and collect native V8 coverage
+        run: |
+          set -euo pipefail
+          mkdir -p TestResults/beneficiary-lookup-enrollment
+          node --experimental-test-coverage --test \
+            --test-coverage-include=Deployments/local-stack/beneficiary-lookup/Enroll-BeneficiaryLookupSyntheticAccounts.cjs \
+            --test-reporter=spec --test-reporter=lcov --test-reporter-destination=stdout \
+            --test-reporter-destination=TestResults/beneficiary-lookup-enrollment/coverage.lcov \
+            Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Enroll-BeneficiaryLookupSyntheticAccounts.test.cjs
+          test -s TestResults/beneficiary-lookup-enrollment/coverage.lcov
+
       - name: Verify SonarQube Cloud prerequisites
         env:
           SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
@@ -1329,8 +1434,9 @@ jobs:
             /d:sonar.cs.opencover.reportsPaths="TestResults/**/coverage.opencover.xml" \
             /d:sonar.cs.vscoveragexml.reportsPaths="TestResults/microsoft-coverage/*.xml" \
             /d:sonar.python.coverage.reportPaths="TestResults/python-coverage/coverage.xml" \
-            /d:sonar.coverageReportPaths="TestResults/powershell-coverage/powershell-coverage.xml" \
-            /d:sonar.test.inclusions="scripts/ci/tests/test_application_conformance.py,scripts/ci/tests/test_c1_ratchet.py,scripts/ci/tests/test_c1_ratchet_context.py,Tools/Shared/Test-OwnerSqlInventory.py,scripts/ci/tests/test_strict_restore_graph.py,scripts/ci/tests/test_c1_ratchet_jobs.py,Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Test-Configuration.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-DatabaseBootstrap.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-W3NativeDiagnostics.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-W3AtomicWrite.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/PowerShellLineCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-PowerShellLineCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-AuthHttpsConfiguration.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/PowerShellCoverageChild.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-PowerShellCoverageChild.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerAdmission.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightQueries.ps1,Tools/Zeka.AuthOwnerProvision.Tests/WorkerRotation/Test-WorkerRotation.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-SafePostgresDiagnostics.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightPrivileges.ps1,Tools/Zeka.AuthOwnerProvision.Tests/BuildContext/Test-OwnerHelperBuildContext.ps1,Tools/Zeka.AuthOwnerProvision.Tests/BuildContext/Test-OwnerImageContainment.py,Shared/WorkerCredentials.TestSupport/ProtectedWorkerCredentialTests.cs,Shared/StaffProjectionTransportTests.cs" \
+            /d:sonar.coverageReportPaths="TestResults/powershell-coverage/powershell-coverage.xml,TestResults/beneficiary-lookup-coverage/beneficiary-lookup-coverage.xml" \
+            /d:sonar.javascript.lcov.reportPaths="TestResults/beneficiary-lookup-enrollment/coverage.lcov" \
+            /d:sonar.test.inclusions="scripts/ci/tests/test_application_conformance.py,scripts/ci/tests/test_c1_ratchet.py,scripts/ci/tests/test_c1_ratchet_context.py,Tools/Shared/Test-OwnerSqlInventory.py,scripts/ci/tests/test_strict_restore_graph.py,scripts/ci/tests/test_c1_ratchet_jobs.py,Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Test-Configuration.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-DatabaseBootstrap.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-W3NativeDiagnostics.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-W3AtomicWrite.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/PowerShellLineCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-PowerShellLineCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-AuthHttpsConfiguration.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/PowerShellCoverageChild.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-PowerShellCoverageChild.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerAdmission.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightQueries.ps1,Tools/Zeka.AuthOwnerProvision.Tests/WorkerRotation/Test-WorkerRotation.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-SafePostgresDiagnostics.ps1,Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightPrivileges.ps1,Tools/Zeka.AuthOwnerProvision.Tests/BuildContext/Test-OwnerHelperBuildContext.ps1,Tools/Zeka.AuthOwnerProvision.Tests/BuildContext/Test-OwnerImageContainment.py,Shared/WorkerCredentials.TestSupport/ProtectedWorkerCredentialTests.cs,Shared/StaffProjectionTransportTests.cs,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1,Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupDatabases.ps1,Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Enroll-BeneficiaryLookupSyntheticAccounts.test.cjs" \
             /d:sonar.qualitygate.wait=true \
             /d:sonar.qualitygate.timeout=300 \
             /d:sonar.token="${SONAR_TOKEN}"
@@ -1354,6 +1460,12 @@ jobs:
                   (base / "Tools/Zeka.AuthOwnerProvision.Tests/Zeka.AuthOwnerProvision.Tests.csproj").resolve(),
               (base / "Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerPreflightQueries.ps1").resolve():
                   (base / "Tools/Zeka.AuthOwnerProvision.Tests/Zeka.AuthOwnerProvision.Tests.csproj").resolve(),
+              (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1").resolve():
+                  (base / "Tools/Zeka.DbMigrate.Tests/Zeka.DbMigrate.Tests.csproj").resolve(),
+              (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupDatabases.ps1").resolve():
+                  (base / "Tools/Zeka.DbMigrate.Tests/Zeka.DbMigrate.Tests.csproj").resolve(),
+              (base / "Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Enroll-BeneficiaryLookupSyntheticAccounts.test.cjs").resolve():
+                  (base / "Services/AuthManager/Tests/Infrastructure.IntegrationTests/Infrastructure.IntegrationTests.csproj").resolve(),
               (base / "Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Test-Configuration.ps1").resolve():
                   (base / "Services/AuthManager/Tests/Infrastructure.IntegrationTests/Infrastructure.IntegrationTests.csproj").resolve(),
               **{
@@ -1597,6 +1709,9 @@ jobs:
 
           base = Path.cwd()
           assertion_scripts = {
+              (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1").resolve(),
+              (base / "Tools/Zeka.DbMigrate.Tests/LocalStackConfiguration/Test-BeneficiaryLookupDatabases.ps1").resolve(),
+              (base / "Services/AuthManager/Tests/Infrastructure.IntegrationTests/Configuration/Enroll-BeneficiaryLookupSyntheticAccounts.test.cjs").resolve(),
               *{(base / "Tools/Zeka.AuthOwnerProvision.Tests/BuildContext" / name).resolve()
                 for name in ("Test-OwnerHelperBuildContext.ps1", "Test-OwnerImageContainment.py")},
               (base / "Tools/Zeka.AuthOwnerProvision.Tests/OperatorBoundary/Test-OwnerAdmission.ps1").resolve(),
@@ -1611,6 +1726,10 @@ jobs:
               },
           }
           main_scripts = {
+              *{(base / "Deployments/local-stack/beneficiary-lookup" / name).resolve()
+                for name in ("Configure-BeneficiaryLookupApplications.ps1", "Initialize-BeneficiaryLookupDatabases.ps1", "New-BeneficiaryLookupTls.ps1",
+                             "Seed-BeneficiaryLookupData.ps1", "Start-BeneficiaryLookupApplications.ps1", "Start-BeneficiaryLookupInfrastructure.ps1",
+                             "Enroll-BeneficiaryLookupSyntheticAccounts.cjs")},
               (base / "Tools/Zeka.AuthOwnerProvision/Prepare-OwnerHelperBuildContext.ps1").resolve(),
               *{(base / "Deployments/local-stack" / name).resolve()
                 for name in ("Test-Configuration.ps1", "Test-DatabaseBootstrap.ps1", "Test-W3NativeDiagnostics.ps1", "Test-W3AtomicWrite.ps1",
