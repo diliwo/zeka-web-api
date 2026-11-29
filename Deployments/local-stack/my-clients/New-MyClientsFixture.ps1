@@ -93,6 +93,17 @@ function Resolve-FixtureTemplate([string]$TemplateName, [string]$OutputName) {
     return $output
 }
 
+function Get-MyClientsInstallationReceiptIdentity($Receipt, [string]$Service, $InitializationId) {
+    if ($Receipt.status -cne 'INITIALIZED' -or $Receipt.service -cne $Service -or
+        $Receipt.database -cne "zeka_m1_$Service" -or $Receipt.initializationId -cne $InitializationId -or
+        $Receipt.clusterId -cnotmatch '^[0-9]{1,20}$' -or $Receipt.sourceCommit -cnotmatch '^[a-f0-9]{40}$') {
+        throw 'MY_CLIENTS_SETTINGS_INSTALLATION_RECEIPT_REJECTED'
+    }
+    "$($Receipt.clusterId)|$($Receipt.sourceCommit)"
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 if ($owner.Name -ine 'DILI_LP\herve' -or (docker context show) -cne 'default' -or $LASTEXITCODE -ne 0 -or
     (Invoke-LocalDocker @('info','--format','{{.ID}}')) -cne $engine) { throw 'MY_CLIENTS_WORKSTATION_REJECTED' }
 
@@ -148,12 +159,7 @@ if ($Stage -in @('Configure','Settings')) {
     $initializations = foreach ($service in @('auth','client')) {
         $receiptPath = Join-Path $root "database\$service\results\result.json"
         $result = ConvertFrom-Json -AsHashtable -InputObject (Read-ScannedFixtureSource $receiptPath)
-        if ($result.status -cne 'INITIALIZED' -or $result.service -cne $service -or
-            $result.database -cne "zeka_m1_$service" -or $result.initializationId -cne $state.initialisationId -or
-            $result.clusterId -cnotmatch '^[0-9]{1,20}$' -or $result.sourceCommit -cnotmatch '^[a-f0-9]{40}$') {
-            throw 'MY_CLIENTS_SETTINGS_INSTALLATION_RECEIPT_REJECTED'
-        }
-        "$($result.clusterId)|$($result.sourceCommit)"
+        Get-MyClientsInstallationReceiptIdentity $result $service $state.initialisationId
     }
     if ($initializations.Count -ne 2 -or $initializations[0] -cne $initializations[1]) {
         throw 'MY_CLIENTS_SETTINGS_INSTALLATION_IDENTITY_MISMATCH'

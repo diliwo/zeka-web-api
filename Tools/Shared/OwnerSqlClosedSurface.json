@@ -123,15 +123,15 @@
       "classification": "reviewed-orchestration-support"
     },
     "Deployments/local-stack/my-clients/New-MyClientsFixture.ps1": {
-      "sha256": "6abd147884aae8accb81fb5bcf604fa3c30325a82912080598d62c2aeb111911",
+      "sha256": "fed190302e21749f5f42f201332f3e13f6c37e60eb489e2d3c4a12bf05a18da0",
       "classification": "reviewed-orchestration-support"
     },
     "Deployments/local-stack/my-clients/Seed-MyClientsData.ps1": {
-      "sha256": "9bcf789c6f22134cf8fcd1984781b0e25e753925b5bd5fd429bb98e9ec926205",
+      "sha256": "24fd6e95eeced6d6dcaab781cf0b3c0ff9d6b9d82b8ebb7f4ca2d5f4fd5a2131",
       "classification": "separate-lifecycle-fixture-sql"
     },
     "Deployments/local-stack/my-clients/Start-MyClientsApplications.ps1": {
-      "sha256": "5b2e9362522ea16fd8d7144becbd1b517704de5bc71e58d0c891ca904653b68f",
+      "sha256": "2953f1d92610653a50f0d32efd05744f6867db65900baeda094e87c9c6dccb82",
       "classification": "reviewed-orchestration-support"
     },
     "Deployments/local-stack/my-clients/read-client-cohort.sql": {

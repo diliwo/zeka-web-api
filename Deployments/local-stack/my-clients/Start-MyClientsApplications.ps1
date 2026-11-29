@@ -16,13 +16,6 @@ $internal = $project + '_internal'
 $edge = $project + '_edge'
 $engine = '0b62f5ec-15d9-4e4b-a450-817d52378eef'
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent()
-$transition = [bool]$PreviousClientImage
-if (($Enrollment -and ($UseAttestedOwnerConfiguration -or $ExpectedClientImage -or $transition)) -or
-    (($UseAttestedOwnerConfiguration -or $transition) -and !$ExpectedClientImage) -or
-    ($transition -and $PreviousClientImage -ceq $ExpectedClientImage)) {
-    throw 'MY_CLIENTS_CLIENT_TRANSITION_PARAMETERS_REJECTED'
-}
-
 function Invoke-LocalDocker([string[]]$Arguments) {
     $output = @(& docker --context default @Arguments 2>&1)
     if ($LASTEXITCODE -ne 0) { throw "MY_CLIENTS_DOCKER_$($Arguments[0].ToUpperInvariant()) (native $LASTEXITCODE)" }
@@ -47,6 +40,27 @@ function Get-FixtureSettingsMount([string]$Path) {
 function Get-ObservedClientMount([string]$Container) {
     return Invoke-LocalDocker @('container','inspect',$Container,'--format',
         '{{range .Mounts}}{{if eq .Destination "/app/appsettings.LocalStack.json"}}{{.Type}}|{{.Source}}|{{.RW}}{{end}}{{end}}')
+}
+
+function Wait-FixtureHttps([string]$Url, [string]$HostHeader) {
+    $curlArguments = @('exec',"$project-frontend-1",'curl','--noproxy','*','--cacert','/run/secrets/fixture-ca.pem',
+        '--max-time','3','--fail','--silent','--output','/dev/null')
+    if ($HostHeader) { $curlArguments += @('--header',"Host: $HostHeader") }
+    for ($attempt = 0; $attempt -lt 15; $attempt++) {
+        $discard = @(& docker --context default @curlArguments $Url 2>&1)
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Seconds 1
+    }
+    throw "MY_CLIENTS_PRIVATE_HTTPS_NOT_READY ($Url)"
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$transition = [bool]$PreviousClientImage
+if (($Enrollment -and ($UseAttestedOwnerConfiguration -or $ExpectedClientImage -or $transition)) -or
+    (($UseAttestedOwnerConfiguration -or $transition) -and !$ExpectedClientImage) -or
+    ($transition -and $PreviousClientImage -ceq $ExpectedClientImage)) {
+    throw 'MY_CLIENTS_CLIENT_TRANSITION_PARAMETERS_REJECTED'
 }
 
 $rootAcl = Get-Acl -LiteralPath $root
@@ -176,17 +190,6 @@ if ($transition) {
     foreach ($service in $images.Keys) {
         Invoke-LocalDocker ($compose + @('up','-d','--no-recreate','--no-deps',$service)) | Out-Null
     }
-}
-function Wait-FixtureHttps([string]$Url, [string]$HostHeader) {
-    $args = @('exec',"$project-frontend-1",'curl','--noproxy','*','--cacert','/run/secrets/fixture-ca.pem',
-        '--max-time','3','--fail','--silent','--output','/dev/null')
-    if ($HostHeader) { $args += @('--header',"Host: $HostHeader") }
-    for ($attempt = 0; $attempt -lt 15; $attempt++) {
-        $discard = @(& docker --context default @args $Url 2>&1)
-        if ($LASTEXITCODE -eq 0) { return }
-        Start-Sleep -Seconds 1
-    }
-    throw "MY_CLIENTS_PRIVATE_HTTPS_NOT_READY ($Url)"
 }
 if (!$transition) {
     Wait-FixtureHttps "https://auth.$($zone):8443/.well-known/jwks.json"

@@ -112,22 +112,30 @@ function Confirm-DatabaseTarget {
         $identifiers[0].Groups[1].Value -cne $clusterId) { throw 'MY_CLIENTS_DATABASE_CONTROL_IDENTITY_REJECTED' }
     return $target
 }
-function Read-RolePassword([string]$Service,[string]$ConnectionKey,[string]$Database,[string]$Role) {
+function Read-RoleCredential([string]$Service,[string]$ConnectionKey,[string]$Database,[string]$Role) {
     $settings = Read-PrivateJson (Join-Path $root "database\$Service\database.LocalStack.json")
     $connection = [Data.Common.DbConnectionStringBuilder]::new()
     $connection.psbase.ConnectionString = $settings.ConnectionStrings[$ConnectionKey]
     $value = [string]$connection['Password']
-    if ($connection['Host'] -cne 'postgres' -or [int]$connection['Port'] -ne 5432 -or
-        $connection['Database'] -cne $Database -or $connection['Username'] -cne $Role -or
-        $value -cnotmatch '^[A-F0-9]{64}$') { throw 'MY_CLIENTS_DATABASE_DELIVERY_REJECTED' }
-    return $value
+    try {
+        if ($connection['Host'] -cne 'postgres' -or [int]$connection['Port'] -ne 5432 -or
+            $connection['Database'] -cne $Database -or $connection['Username'] -cne $Role -or
+            $value -cnotmatch '^[A-F0-9]{64}$') { throw 'MY_CLIENTS_DATABASE_DELIVERY_REJECTED' }
+        return [PSCredential]::new($Role,(ConvertTo-SecureString -String $value -AsPlainText -Force))
+    } finally {
+        $value = $settings = $null
+        $connection.Clear()
+    }
 }
-function Invoke-FixtureSql([string]$Database,[string]$Role,[string]$Credential,[string]$Sql,[switch]$ReadOnly) {
+function Invoke-FixtureSql([string]$Database,[string]$Role,[PSCredential]$Credential,[string]$Sql,[switch]$ReadOnly) {
     $target = Confirm-DatabaseTarget
     $service = switch -CaseSensitive ($Database) {
         'zeka_m1_auth' { 'auth' }
         'zeka_m1_client' { 'client' }
         default { throw 'MY_CLIENTS_DATABASE_NAME_REJECTED' }
+    }
+    if ($null -eq $Credential -or $Credential.UserName -cne $Role -or $Role -cnotin @('postgres', "zeka_${service}_runtime")) {
+        throw 'MY_CLIENTS_DATABASE_DELIVERY_REJECTED'
     }
     $expectedIdentity = "zeka-m1-database/v1:$($proof):$($service):$installerSource"
     $authorityGuard = if ($Role -ceq 'postgres') {
@@ -153,9 +161,10 @@ $guard$;
     $guard = $guard.Replace('__DATABASE__',$Database).Replace('__ROLE__',$Role).
         Replace('__AUTHORITY__',$authorityGuard).Replace('__CLUSTER__',$clusterId).Replace('__DB_IDENTITY__',$expectedIdentity)
     $begin = if ($ReadOnly) { 'BEGIN READ ONLY;' } else { 'BEGIN;' }
-    $stdin = $Credential + [char]10 + $begin + [char]10 + $guard + [char]10 + $Sql + [char]10 + 'COMMIT;' + [char]10
     $launcher = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -X -w -h 127.0.0.1 -p 5432 -U "$1" -d "$2" -Atq -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate'
     try {
+        $stdin = $Credential.GetNetworkCredential().Password + [char]10 + $begin + [char]10 +
+            $guard + [char]10 + $Sql + [char]10 + 'COMMIT;' + [char]10
         $output = @($stdin | & docker --context default exec -i $target sh -eu -c $launcher my-clients $Role $Database 2>&1)
         $native = $LASTEXITCODE
         if ($native -ne 0) {
@@ -276,12 +285,12 @@ SELECT json_build_object('activeOwner',
 '@
     $authSql = $authSql.Replace('__ORG_A__',$orgA).Replace('__SUBJECT__',$subject).
         Replace('__MEMBERSHIP__',$membership).Replace('__FIXTURE__',$FixtureId.ToUpperInvariant())
-    $authenticated = Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authPassword $authSql -ReadOnly
+    $authenticated = Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authCredential $authSql -ReadOnly
     if (!$authenticated.activeOwner) { throw 'MY_CLIENTS_OWNER_ACTIVE_MEMBERSHIP_REJECTED' }
 
     $seal = (Read-Scanned (Join-Path $PSScriptRoot 'seal-client-cohort.sql')).
         Replace('__ORG_A__',$orgA).Replace('__ORG_B__',$orgB).Replace('__MARKER__',$marker)
-    if (!(Invoke-FixtureSql $clientDb 'postgres' $adminPassword $seal -ReadOnly).admitted) {
+    if (!(Invoke-FixtureSql $clientDb 'postgres' $adminCredential $seal -ReadOnly).admitted) {
         throw 'MY_CLIENTS_OWNER_GLOBAL_COHORT_REJECTED'
     }
     $alphaScope = $null
@@ -290,7 +299,7 @@ SELECT json_build_object('activeOwner',
         if ($entries.Count -ne 1 -or $entries[0].Fingerprint -cnotmatch '^[a-f0-9]{64}$') {
             throw 'MY_CLIENTS_OWNER_TENANT_SCOPE_REJECTED'
         }
-        $observed = Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientPassword (Read-CohortSql $organisationId $membership) -ReadOnly
+        $observed = Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientCredential (Read-CohortSql $organisationId $membership) -ReadOnly
         if ($observed.fingerprint -cne $entries[0].Fingerprint -or !$observed.ownerHasNoStaffProjection) {
             throw 'MY_CLIENTS_OWNER_FINGERPRINT_OR_STAFF_CONFLICT'
         }
@@ -325,6 +334,9 @@ SELECT json_build_object('activeOwner',
     'MY_CLIENTS_NON_WORKER_OWNER_ATTESTED_READ_ONLY'
 }
 
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$authCredential = $clientCredential = $adminCredential = $null
 try {
     Assert-PrivatePath $root -Directory
     $sealedCohort = Test-Path -LiteralPath $publicReceiptPath -PathType Leaf
@@ -363,16 +375,19 @@ try {
     if ($clientSettings.Contains('MyClientsSyntheticScope') -ne $AttestNonWorkerOwner.IsPresent) {
         throw 'MY_CLIENTS_RUNTIME_SCOPE_STATE_REJECTED'
     }
-    $authPassword = Read-RolePassword 'auth' 'Default' $authDb 'zeka_auth_runtime'
-    $clientPassword = Read-RolePassword 'client' 'ClientApiConnection' $clientDb 'zeka_client_runtime'
+    $authCredential = Read-RoleCredential 'auth' 'Default' $authDb 'zeka_auth_runtime'
+    $clientCredential = Read-RoleCredential 'client' 'ClientApiConnection' $clientDb 'zeka_client_runtime'
     $adminPath = Join-Path $root 'postgres-admin'
     Assert-PrivatePath $adminPath
-    $adminPassword = [IO.File]::ReadAllText($adminPath)
-    if ($adminPassword -cnotmatch '^[A-F0-9]{64}$') { throw 'MY_CLIENTS_ADMIN_IDENTITY_REJECTED' }
+    $adminValue = [IO.File]::ReadAllText($adminPath)
+    try {
+        if ($adminValue -cnotmatch '^[A-F0-9]{64}$') { throw 'MY_CLIENTS_ADMIN_IDENTITY_REJECTED' }
+        $adminCredential = [PSCredential]::new('postgres',(ConvertTo-SecureString -String $adminValue -AsPlainText -Force))
+    } finally { $adminValue = $null }
 
     $targetProbe = "SELECT json_build_object('admitted', true);"
-    if (!(Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authPassword $targetProbe -ReadOnly).admitted -or
-        !(Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientPassword $targetProbe -ReadOnly).admitted) {
+    if (!(Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authCredential $targetProbe -ReadOnly).admitted -or
+        !(Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientCredential $targetProbe -ReadOnly).admitted) {
         throw 'MY_CLIENTS_DATABASE_BINDING_REJECTED'
     }
 
@@ -395,8 +410,8 @@ SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
     AND NOT EXISTS (SELECT FROM public."SocialWorkers")
     AND NOT EXISTS (SELECT FROM public."SocialCases"));
 '@
-    if (!(Invoke-FixtureSql $authDb 'postgres' $adminPassword $authEmpty -ReadOnly).empty -or
-        !(Invoke-FixtureSql $clientDb 'postgres' $adminPassword $clientEmpty -ReadOnly).empty) {
+    if (!(Invoke-FixtureSql $authDb 'postgres' $adminCredential $authEmpty -ReadOnly).empty -or
+        !(Invoke-FixtureSql $clientDb 'postgres' $adminCredential $clientEmpty -ReadOnly).empty) {
         throw 'MY_CLIENTS_ENROLLMENT_DATA_ALREADY_PRESENT'
     }
 
@@ -425,7 +440,7 @@ SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
         $sql = $membershipTemplate.Replace('__ORGANISATION__',$orgA).Replace('__OWNER__',$ownerA).
             Replace('__SUBJECT__',$subject).Replace('__ROLE_UPPER__',$person.ToUpperInvariant()).
             Replace('__FIXTURE_UPPER__',$FixtureId.ToUpperInvariant())
-        $created = Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authPassword $sql
+        $created = Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authCredential $sql
         $memberships[$person] = Confirm-Guid $created.membershipId
     }
 
@@ -444,7 +459,7 @@ SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
             Replace('__MARKER__',$marker)
         $sql += [char]10
         $sql += Read-CohortSql $organisationId $memberA
-        $seeded = Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientPassword $sql
+        $seeded = Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientCredential $sql
         if ($seeded.fingerprint -cnotmatch '^[a-f0-9]{64}$' -or
             ($alpha -and ($seeded.clients -ne 6 -or $seeded.workers -ne 2 -or $seeded.cases -ne 8)) -or
             (!$alpha -and ($seeded.clients -ne 1 -or $seeded.workers -ne 1 -or $seeded.cases -ne 1))) {
@@ -457,7 +472,7 @@ SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
     $stage = 'seal'
     $seal = (Read-Scanned (Join-Path $PSScriptRoot 'seal-client-cohort.sql')).
         Replace('__ORG_A__',$orgA).Replace('__ORG_B__',$orgB).Replace('__MARKER__',$marker)
-    $sealed = Invoke-FixtureSql $clientDb 'postgres' $adminPassword $seal -ReadOnly
+    $sealed = Invoke-FixtureSql $clientDb 'postgres' $adminCredential $seal -ReadOnly
     if (!$sealed.admitted) { throw 'MY_CLIENTS_DATABASE_SEAL_REJECTED' }
     $clientSettings.MyClientsSyntheticScope = $configuration
     $pendingSettings = Join-Path $root 'settings\client.my-clients-pending'
@@ -486,5 +501,8 @@ SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
     Write-Error "$stage $safe" -ErrorAction Continue
     exit 1
 } finally {
-    $authPassword = $clientPassword = $adminPassword = $clientSettings = $null
+    foreach ($credential in @($authCredential,$clientCredential,$adminCredential)) {
+        if ($null -ne $credential) { $credential.Password.Dispose() }
+    }
+    $authCredential = $clientCredential = $adminCredential = $clientSettings = $null
 }
