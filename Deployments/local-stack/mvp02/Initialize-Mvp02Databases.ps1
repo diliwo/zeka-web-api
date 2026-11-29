@@ -6,15 +6,6 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SetupSource
 )
 
-$ErrorActionPreference = 'Stop'
-$project = "zeka-mvp02-$FixtureId"
-$engine = '0b62f5ec-15d9-4e4b-a450-817d52378eef'
-$privateRoot = "D:\Workspace\ZekaLocal\$project"
-$privateDatabase = Join-Path $privateRoot 'database'
-$statePath = Join-Path $privateRoot 'infrastructure.json'
-$deployment = Split-Path $PSScriptRoot -Parent
-$repository = [IO.Path]::GetFullPath((Join-Path $deployment '..\..'))
-
 function Get-DockerMetadata([string[]]$Arguments) {
     $output = @(& docker --context default @Arguments 2>&1)
     if ($LASTEXITCODE -ne 0) { throw "ZEK52_DATABASE_DOCKER_METADATA_FAILED (native $LASTEXITCODE)" }
@@ -36,6 +27,103 @@ function Get-SafeResultCode($Value) {
     if ([string]$Value -cmatch '^[A-Za-z][A-Za-z0-9_-]{1,64}$') { return [string]$Value }
     return 'UNKNOWN'
 }
+
+function Invoke-Mvp02DatabaseSetup {
+    param(
+        [Parameter(Mandatory)][string]$PrivateRoot,
+        [Parameter(Mandatory)][string]$PrivateDatabase,
+        [Parameter(Mandatory)][string]$Engine,
+        [Parameter(Mandatory)][string]$FixtureId,
+        [Parameter(Mandatory)][string]$SetupImage,
+        [Parameter(Mandatory)][string]$SetupSource,
+        [Parameter(Mandatory)][string]$BootstrapRoot,
+        [Parameter(Mandatory)][Collections.IDictionary]$State
+    )
+    $project = "zeka-mvp02-$FixtureId"
+    [IO.Directory]::CreateDirectory($privateDatabase) | Out-Null
+    Initialize-W3Diagnostics -Directory (Join-Path $privateDatabase 'diagnostics') -FixtureId $project -EngineId $engine | Out-Null
+    $adminMount = Get-W3MountSource -WindowsPath (Join-Path $privateRoot 'postgres-admin')
+    $clusterId = $null
+    foreach ($service in @('auth', 'client')) {
+        $serviceRoot = Join-Path $privateDatabase $service
+        $results = Join-Path $serviceRoot 'results'
+        [IO.Directory]::CreateDirectory($results) | Out-Null
+        $request = @{
+            # This is the unchanged runner's schema/role namespace, separate from the Docker project.
+            Project = 'zeka-m1'; Service = $service; InitializationId = $state.initialisationId
+            SourceCommit = $SetupSource; Completed = $false; ClusterId = $clusterId
+            SchemaSha256 = $null; HistorySha256 = $null
+        }
+        $requestFile = Join-Path $serviceRoot 'request.json'
+        $migratorFile = Join-Path $serviceRoot 'migrator-password'
+        $runtimeFile = Join-Path $serviceRoot 'runtime-password'
+        $runtimeSettings = Join-Path $serviceRoot 'database.LocalStack.json'
+        $key = if ($service -eq 'auth') { 'Default' } else { 'ClientApiConnection' }
+        $runtimeValue = New-Password
+        try {
+            Write-FixtureFile $requestFile ($request | ConvertTo-Json -Compress)
+            Write-FixtureFile $migratorFile (New-Password)
+            Write-FixtureFile $runtimeFile $runtimeValue
+            $connection = "Host=postgres;Port=5432;Database=zeka_m1_$service;Username=zeka_${service}_runtime;Password=$runtimeValue;Pooling=false;Timeout=5;Command Timeout=30;SSL Mode=Disable;Include Error Detail=false"
+            Write-FixtureFile $runtimeSettings (@{ConnectionStrings = @{$key = $connection}} | ConvertTo-Json -Compress)
+        } finally {
+            $connection = $null
+            $runtimeValue = $null
+        }
+        $name = "$project-bootstrap-$service"
+        $inputs = [ordered]@{
+            '/run/setup/request.json' = $requestFile
+            '/run/secrets/migrator-password' = $migratorFile
+            '/run/secrets/runtime-password' = $runtimeFile
+            '/run/secrets/runtime-config.json' = $runtimeSettings
+            "/run/source/bootstrap-$service-roles.sql" = Join-Path $bootstrapRoot "bootstrap-$service-roles.sql"
+        }
+        $argsList = @('run', '--name', $name, '--network', $state.internalNetwork,
+            '--label', "com.diliwo.zeka.mvp02=$FixtureId", '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges=true', '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m',
+            '--log-driver', 'none', '--mount', "type=bind,src=$($adminMount.DaemonPath),dst=/run/secrets/admin-password,readonly")
+        foreach ($entry in $inputs.GetEnumerator()) {
+            $mount = Get-W3MountSource -WindowsPath $entry.Value
+            $argsList += @('--mount', "type=bind,src=$($mount.DaemonPath),dst=$($entry.Key),readonly")
+        }
+        $resultMount = Get-W3MountSource -WindowsPath $results
+        $argsList += @('--mount', "type=bind,src=$($resultMount.DaemonPath),dst=/run/results", $SetupImage)
+
+        $null = @(& docker --context default @argsList 2>&1)
+        $native = $LASTEXITCODE
+        $resultFile = Join-Path $results 'result.json'
+        if (-not (Test-Path -LiteralPath $resultFile -PathType Leaf)) {
+            throw "ZEK52_DATABASE_RESULT_ABSENT ($service native $native)"
+        }
+        $scan = @(sonar analyze secrets $resultFile 2>&1)
+        if ($LASTEXITCODE -ne 0) { throw "ZEK52_DATABASE_RESULT_SCAN_REJECTED ($service native $native)" }
+        $result = ConvertFrom-Json -AsHashtable -InputObject (Get-Content -LiteralPath $resultFile -Raw)
+        $safeReceipt = [ordered]@{
+            service = $service; native = $native; status = Get-SafeResultCode $result.status
+            stage = Get-SafeResultCode $result.stage; code = Get-SafeResultCode $result.code
+            sqlState = if ($result.sqlState -cmatch '^[0-9A-Z]{5}$') { $result.sqlState } else { $null }
+        }
+        $safeReceipt | ConvertTo-Json -Compress
+        if ($native -ne 0 -or $result.status -cne 'INITIALIZED' -or $result.service -cne $service -or
+            $result.clusterId -cnotmatch '^[0-9]{1,20}$' -or ($clusterId -and $clusterId -cne $result.clusterId)) {
+            throw "ZEK52_DATABASE_SETUP_NOT_ADMITTED ($service)"
+        }
+        $clusterId = [string]$result.clusterId
+    }
+    Write-Output 'ZEK52_DATABASES_INITIALIZED'
+}
+
+# Dot-sourcing loads functions only. The launcher below always applies the workstation admission checks.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$ErrorActionPreference = 'Stop'
+$project = "zeka-mvp02-$FixtureId"
+$engine = '0b62f5ec-15d9-4e4b-a450-817d52378eef'
+$privateRoot = "D:\Workspace\ZekaLocal\$project"
+$privateDatabase = Join-Path $privateRoot 'database'
+$statePath = Join-Path $privateRoot 'infrastructure.json'
+$deployment = Split-Path $PSScriptRoot -Parent
+$repository = [IO.Path]::GetFullPath((Join-Path $deployment '..\..'))
 
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent()
 $privateAcl = Get-Acl -LiteralPath $privateRoot
@@ -79,74 +167,5 @@ if ($image -cne ('{0}|{1}|{2}|app|["dotnet","zeka-local-db-setup.dll"]' -f $Setu
 }
 
 . $diagnosticSource
-[IO.Directory]::CreateDirectory($privateDatabase) | Out-Null
-Initialize-W3Diagnostics -Directory (Join-Path $privateDatabase 'diagnostics') -FixtureId $project -EngineId $engine | Out-Null
-$adminMount = Get-W3MountSource -WindowsPath (Join-Path $privateRoot 'postgres-admin')
-$clusterId = $null
-foreach ($service in @('auth', 'client')) {
-    $serviceRoot = Join-Path $privateDatabase $service
-    $results = Join-Path $serviceRoot 'results'
-    [IO.Directory]::CreateDirectory($results) | Out-Null
-    $request = @{
-        # This is the unchanged runner's schema/role namespace, separate from the Docker project.
-        Project = 'zeka-m1'; Service = $service; InitializationId = $state.initialisationId
-        SourceCommit = $SetupSource; Completed = $false; ClusterId = $clusterId
-        SchemaSha256 = $null; HistorySha256 = $null
-    }
-    $requestFile = Join-Path $serviceRoot 'request.json'
-    $migratorFile = Join-Path $serviceRoot 'migrator-password'
-    $runtimeFile = Join-Path $serviceRoot 'runtime-password'
-    $runtimeSettings = Join-Path $serviceRoot 'database.LocalStack.json'
-    $key = if ($service -eq 'auth') { 'Default' } else { 'ClientApiConnection' }
-    $runtimeValue = New-Password
-    try {
-        Write-FixtureFile $requestFile ($request | ConvertTo-Json -Compress)
-        Write-FixtureFile $migratorFile (New-Password)
-        Write-FixtureFile $runtimeFile $runtimeValue
-        $connection = "Host=postgres;Port=5432;Database=zeka_m1_$service;Username=zeka_${service}_runtime;Password=$runtimeValue;Pooling=false;Timeout=5;Command Timeout=30;SSL Mode=Disable;Include Error Detail=false"
-        Write-FixtureFile $runtimeSettings (@{ConnectionStrings = @{$key = $connection}} | ConvertTo-Json -Compress)
-    } finally {
-        $connection = $null
-        $runtimeValue = $null
-    }
-    $name = "$project-bootstrap-$service"
-    $inputs = [ordered]@{
-        '/run/setup/request.json' = $requestFile
-        '/run/secrets/migrator-password' = $migratorFile
-        '/run/secrets/runtime-password' = $runtimeFile
-        '/run/secrets/runtime-config.json' = $runtimeSettings
-        "/run/source/bootstrap-$service-roles.sql" = Join-Path $bootstrapRoot "bootstrap-$service-roles.sql"
-    }
-    $argsList = @('run', '--name', $name, '--network', $state.internalNetwork,
-        '--label', "com.diliwo.zeka.mvp02=$FixtureId", '--cap-drop', 'ALL',
-        '--security-opt', 'no-new-privileges=true', '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m',
-        '--log-driver', 'none', '--mount', "type=bind,src=$($adminMount.DaemonPath),dst=/run/secrets/admin-password,readonly")
-    foreach ($entry in $inputs.GetEnumerator()) {
-        $mount = Get-W3MountSource -WindowsPath $entry.Value
-        $argsList += @('--mount', "type=bind,src=$($mount.DaemonPath),dst=$($entry.Key),readonly")
-    }
-    $resultMount = Get-W3MountSource -WindowsPath $results
-    $argsList += @('--mount', "type=bind,src=$($resultMount.DaemonPath),dst=/run/results", $SetupImage)
-
-    $null = @(& docker --context default @argsList 2>&1)
-    $native = $LASTEXITCODE
-    $resultFile = Join-Path $results 'result.json'
-    if (-not (Test-Path -LiteralPath $resultFile -PathType Leaf)) {
-        throw "ZEK52_DATABASE_RESULT_ABSENT ($service native $native)"
-    }
-    $scan = @(sonar analyze secrets $resultFile 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw "ZEK52_DATABASE_RESULT_SCAN_REJECTED ($service native $native)" }
-    $result = ConvertFrom-Json -AsHashtable -InputObject (Get-Content -LiteralPath $resultFile -Raw)
-    $safeReceipt = [ordered]@{
-        service = $service; native = $native; status = Get-SafeResultCode $result.status
-        stage = Get-SafeResultCode $result.stage; code = Get-SafeResultCode $result.code
-        sqlState = if ($result.sqlState -cmatch '^[0-9A-Z]{5}$') { $result.sqlState } else { $null }
-    }
-    $safeReceipt | ConvertTo-Json -Compress
-    if ($native -ne 0 -or $result.status -cne 'INITIALIZED' -or $result.service -cne $service -or
-        $result.clusterId -cnotmatch '^[0-9]{1,20}$' -or ($clusterId -and $clusterId -cne $result.clusterId)) {
-        throw "ZEK52_DATABASE_SETUP_NOT_ADMITTED ($service)"
-    }
-    $clusterId = [string]$result.clusterId
-}
-Write-Output 'ZEK52_DATABASES_INITIALIZED'
+Invoke-Mvp02DatabaseSetup -PrivateRoot $privateRoot -PrivateDatabase $privateDatabase -Engine $engine `
+    -FixtureId $FixtureId -SetupImage $SetupImage -SetupSource $SetupSource -BootstrapRoot $bootstrapRoot -State $state
