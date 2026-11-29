@@ -1,5 +1,7 @@
+using System.Data;
 using System.Data.Common;
 using System.Runtime.ExceptionServices;
+using ClientManagement.Application.Clients.Queries.MyClients;
 using ClientManagement.Application.Common.Authorization;
 using ClientManagement.Application.ActionWrites;
 using Microsoft.EntityFrameworkCore;
@@ -107,7 +109,7 @@ internal sealed class TenantCommandGuard(TenantTransactionAttemptState attempt, 
 
 internal sealed class TenantTransactionExecutor(ApplicationDbContext database, ITenantContextAccessor tenant,
     TenantTransactionAttemptState attempt, PostCommitNotifications notifications,
-    ActionWriteAuthorityScope actionAuthority) : ITenantTransactionExecutor
+    ActionWriteAuthorityScope actionAuthority) : ITenantTransactionExecutor, IMyClientsReadSnapshot
 {
     private sealed class NonRetryableAttemptFailure(ExceptionDispatchInfo original)
         : Exception("A non-replaying tenant attempt failed.")
@@ -153,8 +155,96 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
         return ExecuteOneAttemptAsync(work, organisation, ordinaryActivity: true, cancellationToken);
     }
 
+    public Task<T> ExecuteReadSnapshotAsync<T>(Func<CancellationToken, Task<T>> read, CancellationToken cancellationToken)
+    {
+        var organisation = tenant.Current.OrganisationId.Value;
+        if (organisation == Guid.Empty) throw new TenantAccessException(AccessFailure.Denied);
+        return ExecuteOneAttemptAsync(read, organisation, ordinaryActivity: false, cancellationToken,
+            IsolationLevel.RepeatableRead);
+    }
+
+    internal async Task<bool> MatchesMyClientsFixtureAsync(string expectedDatabase, Guid fixtureId,
+        CancellationToken cancellationToken)
+    {
+        var transaction = database.Database.CurrentTransaction?.GetDbTransaction();
+        if (transaction is null || transaction.IsolationLevel != IsolationLevel.RepeatableRead
+            || !attempt.IsActive || attempt.OrganisationId != tenant.Current.OrganisationId.Value)
+            return false;
+
+        var connection = database.Database.GetDbConnection();
+        if (!string.Equals(connection.Database, expectedDatabase, StringComparison.Ordinal))
+            return false;
+
+        await using var marker = connection.CreateCommand();
+        marker.Transaction = transaction;
+        marker.CommandText = """
+            SELECT pg_catalog.shobj_description(d.oid, 'pg_database')
+            FROM pg_catalog.pg_database AS d
+            WHERE d.datname = pg_catalog.current_database()
+            """;
+        if (!attempt.Allows(marker)) return false;
+        return await marker.ExecuteScalarAsync(cancellationToken) is string value
+            && string.Equals(value, $"zeka:my-clients:synthetic-utc:v1:{fixtureId:D}", StringComparison.Ordinal);
+    }
+
+    internal async Task<string?> ReadMyClientsFixtureFingerprintAsync(CancellationToken cancellationToken)
+    {
+        var transaction = database.Database.CurrentTransaction?.GetDbTransaction();
+        if (transaction is null || transaction.IsolationLevel != IsolationLevel.RepeatableRead
+            || !attempt.IsActive || attempt.OrganisationId != tenant.Current.OrganisationId.Value)
+            return null;
+
+        await using var command = database.Database.GetDbConnection().CreateCommand();
+        command.Transaction = transaction;
+        // The runtime RLS context and explicit tenant predicate both apply. Only assignment metadata
+        // is included in the fixture seal, including rows hidden by soft-deletion.
+        command.CommandText = """
+            WITH clients AS (
+                SELECT 1 AS kind, "Id" AS id, 'client:' || "Id" || ':' || "Softdelete"::int AS line
+                FROM public."Clients" WHERE "OrganisationId" = @organisation
+                ORDER BY "Id" LIMIT @cap_plus_one
+            ), workers AS (
+                SELECT 2 AS kind, "SocialWorkerId" AS id,
+                    'worker:' || "SocialWorkerId" || ':' || "OrganisationMembershipId" || ':'
+                    || "ProjectionVersion" || ':' || "LastProjectionEventId" || ':' || "Softdelete"::int AS line
+                FROM public."SocialWorkers" WHERE "OrganisationId" = @organisation
+                ORDER BY "SocialWorkerId" LIMIT @cap_plus_one
+            ), cases AS (
+                SELECT 3 AS kind, "SchoolRegistrationId" AS id,
+                    CASE WHEN "StartDate" BETWEEN TIMESTAMP '0001-01-01' AND TIMESTAMP '9999-12-31 23:59:59.999999'
+                        AND ("EndDate" IS NULL OR "EndDate" BETWEEN TIMESTAMP '0001-01-01'
+                            AND TIMESTAMP '9999-12-31 23:59:59.999999')
+                    THEN 'case:' || "SchoolRegistrationId" || ':' || "ClientId" || ':' || "SocialWorkerId" || ':'
+                        || pg_catalog.to_char("StartDate", 'YYYY-MM-DD"T"HH24:MI:SS.US') || ':'
+                        || COALESCE(pg_catalog.to_char("EndDate", 'YYYY-MM-DD"T"HH24:MI:SS.US'), '-')
+                        || ':' || "Softdelete"::int END AS line
+                FROM public."SocialCases" WHERE "OrganisationId" = @organisation
+                ORDER BY "SchoolRegistrationId" LIMIT @cap_plus_one
+            )
+            SELECT CASE WHEN count(*) FILTER (WHERE kind = 1) >= @cap_plus_one
+                OR count(*) FILTER (WHERE kind = 2) >= @cap_plus_one
+                OR count(*) FILTER (WHERE kind = 3) >= @cap_plus_one
+                OR count(line) <> count(*) THEN NULL
+            ELSE pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
+                COALESCE(pg_catalog.string_agg(line || E'\n', '' ORDER BY kind, id), ''), 'UTF8')), 'hex')
+            END
+            FROM (SELECT * FROM clients UNION ALL SELECT * FROM workers UNION ALL SELECT * FROM cases) AS evidence
+            """;
+        var organisation = command.CreateParameter();
+        organisation.ParameterName = "organisation";
+        organisation.Value = attempt.OrganisationId;
+        command.Parameters.Add(organisation);
+        var limit = command.CreateParameter();
+        limit.ParameterName = "cap_plus_one";
+        limit.Value = MyClientsSyntheticScope.MaxRowsPerFixtureTable + 1;
+        command.Parameters.Add(limit);
+
+        return attempt.Allows(command) ? await command.ExecuteScalarAsync(cancellationToken) as string : null;
+    }
+
     private async Task<T> ExecuteOneAttemptAsync<T>(Func<CancellationToken, Task<T>> work,
-        Guid organisation, bool ordinaryActivity, CancellationToken cancellationToken)
+        Guid organisation, bool ordinaryActivity, CancellationToken cancellationToken,
+        IsolationLevel? isolationLevel = null)
     {
         try
         {
@@ -162,7 +252,10 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
             // retry classifier, then rethrow the exact original: no body/authority decision can replay.
             return await database.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
             {
-                try { return await ExecuteAttemptAsync(work, organisation, ordinaryActivity, cancellationToken); }
+                try
+                {
+                    return await ExecuteAttemptAsync(work, organisation, ordinaryActivity, cancellationToken, isolationLevel);
+                }
                 catch (Exception error) { throw new NonRetryableAttemptFailure(ExceptionDispatchInfo.Capture(error)); }
             });
         }
@@ -173,7 +266,7 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
         }
     }
     private async Task<T> ExecuteAttemptAsync<T>(Func<CancellationToken, Task<T>> work, Guid organisation,
-        bool ordinaryActivity, CancellationToken cancellationToken)
+        bool ordinaryActivity, CancellationToken cancellationToken, IsolationLevel? isolationLevel = null)
     {
         // Consumed for one mutation attempt only. Receipt-only ambiguous-commit reconciliation is a
         // separate read attempt in the same DI scope and must not recheck an aged authority decision.
@@ -184,7 +277,9 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
         try
         {
             await database.Database.OpenConnectionAsync(cancellationToken);
-            transaction = await database.Database.BeginTransactionAsync(cancellationToken);
+            transaction = isolationLevel is { } level
+                ? await database.Database.BeginTransactionAsync(level, cancellationToken)
+                : await database.Database.BeginTransactionAsync(cancellationToken);
             var dbTransaction = transaction.GetDbTransaction();
             var connection = AssertNpgsql(database.Database.GetDbConnection());
             attempt.Begin(dbTransaction, organisation, transaction.TransactionId, connection.ProcessID);

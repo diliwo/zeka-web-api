@@ -1,3 +1,4 @@
+using ClientManagement.Application.Clients.Queries.MyClients;
 using ClientManagement.Application.Common.Authorization;
 using ClientManagement.Core.Interfaces;
 using MediatR;
@@ -13,12 +14,14 @@ public sealed record BeneficiaryIdentityDto(int BeneficiaryId, string DisplayNam
 [RequiresTenantPermission("Clients.ViewAll", "Clients.ViewAssigned")]
 public sealed record GetBeneficiaryIdentityQuery(int BeneficiaryId) : IRequest<BeneficiaryIdentityDto?>;
 
-public sealed class GetBeneficiaryIdentityQueryHandler(IRepositoryManager repository)
+public sealed class GetBeneficiaryIdentityQueryHandler(IRepositoryManager repository, IMyClientsAssignmentReads? myClients = null)
     : IRequestHandler<GetBeneficiaryIdentityQuery, BeneficiaryIdentityDto?>
 {
     public Task<BeneficiaryIdentityDto?> Handle(
         GetBeneficiaryIdentityQuery request, CancellationToken cancellationToken) =>
-        repository.Client.GetClients()
+        myClients?.IsConfigured == true
+            ? myClients.IdentityAsync(request.BeneficiaryId, cancellationToken)
+            : repository.Client.GetClients()
             .Where(client => client.Id == request.BeneficiaryId && client.Id > 0)
             .Select(client => new BeneficiaryIdentityDto(client.Id, client.LastName + " " + client.FirstName))
             .SingleOrDefaultAsync(cancellationToken);

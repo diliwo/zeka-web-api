@@ -150,7 +150,8 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
             .OrderBy(x => x.Name).ToDictionary(x => x.Name, x => x.Value.Clone()));
     }
 
-    private async Task<WebApplication> Host(Access access, ILoggerProvider? logs = null)
+    private async Task<WebApplication> Host(Access access, ILoggerProvider? logs = null,
+        IReadOnlyDictionary<string, string?>? settings = null, TimeProvider? clock = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
         builder.Logging.ClearProviders();
@@ -161,6 +162,10 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
             ["ConnectionStrings:ClientApiConnection"] = database.RuntimeConnectionString,
             ["FileServerPath"] = Path.GetTempPath()
         });
+        if (settings is not null)
+            builder.Configuration.AddInMemoryCollection(settings);
+        if (clock is not null)
+            builder.Services.AddSingleton(clock);
         builder.Services.AddTenantContext();
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddSingleton<ClientManagement.Core.Interfaces.ICurrentUserService, CurrentUserService>();

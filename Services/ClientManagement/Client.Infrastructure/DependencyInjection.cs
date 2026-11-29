@@ -1,3 +1,4 @@
+using ClientManagement.Application.Clients.Queries.MyClients;
 using ClientManagement.Application.Common.Helpers;
 using ClientManagement.Core.Entities;
 using ClientManagement.Core.Interfaces;
@@ -40,7 +41,11 @@ public static class DependencyInjection
         services.AddScoped<ClientManagement.Application.ActionWrites.IActionAuthorityReads,
             Authorization.ActionAuthorityClient>();
         services.AddScoped<TenantCommandGuard>();
-        services.AddScoped<ITenantTransactionExecutor, TenantTransactionExecutor>();
+        services.AddScoped<TenantTransactionExecutor>();
+        services.AddScoped<ITenantTransactionExecutor>(sp => sp.GetRequiredService<TenantTransactionExecutor>());
+        services.AddScoped<IMyClientsReadSnapshot>(sp => sp.GetRequiredService<TenantTransactionExecutor>());
+        services.AddSingleton(MyClientsSyntheticScope.Read(configuration));
+        services.AddScoped<IMyClientsAssignmentReads, MyClientsAssignmentReads>();
         services.TryAddScoped<PostCommitNotifications>();
         services.AddScoped<IClientParentLock, ClientParentLock>();
         services.AddScoped<ClientManagement.Application.ActionWrites.IActionWriteStore, Persistence.ActionWriteStore>();
