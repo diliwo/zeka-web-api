@@ -23,9 +23,14 @@ Build the Auth, Gateway and Client Release outputs in separate build contexts co
 
     pwsh -NoProfile -File "$dir/Start-MyClientsApplications.ps1" -FixtureId $fixture -Enrollment
     pwsh -NoProfile -File "$dir/Seed-MyClientsData.ps1" -FixtureId $fixture
-    pwsh -NoProfile -File "$dir/Start-MyClientsApplications.ps1" -FixtureId $fixture
+    pwsh -NoProfile -File "$dir/Seed-MyClientsData.ps1" -FixtureId $fixture -AttestNonWorkerOwner
+    $clientImage = docker --context default image inspect "zeka-my-clients-client-exact:${fixture}" --format '{{.ID}}'
+    if ($LASTEXITCODE -ne 0) { throw 'The exact fixture Client image is missing.' }
+    pwsh -NoProfile -File "$dir/Start-MyClientsApplications.ps1" -FixtureId $fixture -UseAttestedOwnerConfiguration -ExpectedClientImage $clientImage
 
 Enrollment uses the genuine HTTPS Gateway, Auth registration, isolated Mailpit, deliberate email verification and genuine sessions. The fixture seeds both organisations and UTC wall values for half-open assignment intervals. The seeder verifies the same PostgreSQL 17 cluster, owned data volume and database identities recorded by the installer before enrollment or seeding. It verifies catalogue counts and per-organisation fingerprints before supplying the protected synthetic scope to Client. The installer database identity stays intact.
+
+The read-only owner attestation verifies the fictional owner's active Auth membership and absence from the sealed Client staff projection. It saves separate protected settings for the verified empty owner workload. Use the same enrollment attempt for seeding and attestation if a guarded recovery uses a non-default attempt. When replacing the Client in a running fixture, also pass its current immutable image ID as `-PreviousClientImage` and the verified replacement ID as `-ExpectedClientImage` to switch only that service.
 
 Open the exact origin https://app.<fixture ID>.my-clients.zeka-m1.test:24447 from a disposable Chromium profile on the fixture's edge network with only the fixture CA added to that profile's trust. Windows ingress binds to IPv4 loopback. Keep hostname and certificate validation enabled. Existing Windows hosts entries and trust stores need no changes.
 
