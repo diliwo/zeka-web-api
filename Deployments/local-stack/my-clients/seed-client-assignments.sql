@@ -62,27 +62,3 @@ SELECT anchor.instant + periods.started, anchor.instant + periods.ended, w."Soci
 FROM intervals periods CROSS JOIN anchor
 JOIN public."Clients" c ON c."ReferenceNumber" = '__MARKER__-' || periods.reference
 JOIN public."SocialWorkers" w ON w."UserName" = '__MARKER__-' || periods.worker;
-
--- Canonical minimal identity/interval lines, lowercase GUIDs, ASCII decimal and LF.
-WITH exact_rows(kind, id, line) AS (
-    SELECT 1, "Id", 'client:' || "Id" || ':' || ("Softdelete"::int) FROM public."Clients"
-    UNION ALL
-    SELECT 2, "SocialWorkerId", 'worker:' || "SocialWorkerId" || ':' || "OrganisationMembershipId"
-        || ':' || "ProjectionVersion" || ':' || "LastProjectionEventId" || ':' || ("Softdelete"::int)
-    FROM public."SocialWorkers"
-    UNION ALL
-    SELECT 3, "SchoolRegistrationId", 'case:' || "SchoolRegistrationId" || ':' || "ClientId"
-        || ':' || "SocialWorkerId" || ':' || to_char("StartDate",'YYYY-MM-DD"T"HH24:MI:SS.US')
-        || ':' || coalesce(to_char("EndDate",'YYYY-MM-DD"T"HH24:MI:SS.US'), '-') || ':' || ("Softdelete"::int)
-    FROM public."SocialCases"
-)
-SELECT json_build_object(
-    'fingerprint', encode(sha256(convert_to(string_agg(line, chr(10) ORDER BY kind,id) || chr(10), 'UTF8')), 'hex'),
-    'clients', (SELECT count(*) FROM public."Clients"),
-    'workers', (SELECT count(*) FROM public."SocialWorkers"),
-    'cases', (SELECT count(*) FROM public."SocialCases"),
-    'expectedVisible', (SELECT json_agg(json_build_object('beneficiaryId',"Id", 'firstName',"FirstName",
-        'lastName',"LastName", 'dateOfBirth',"BirthDate") ORDER BY "LastName","FirstName","Id")
-        FROM public."Clients" WHERE "ReferenceNumber" IN ('__MARKER__-current','__MARKER__-handover')),
-    'contactTargetId', (SELECT "Id" FROM public."Clients" WHERE "ReferenceNumber" = '__MARKER__-current'))
-FROM exact_rows;

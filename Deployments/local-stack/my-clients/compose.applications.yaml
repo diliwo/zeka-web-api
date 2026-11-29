@@ -70,7 +70,7 @@ services:
         aliases: ["client.${ZEKA_MY_CLIENTS_DNS_ZONE:?Owned fixture DNS zone required}"]
     volumes:
       - type: bind
-        source: ${ZEKA_MY_CLIENTS_RUNTIME_ROOT:?Owned fixture settings root required}/settings/client.json
+        source: ${ZEKA_MY_CLIENTS_CLIENT_SETTINGS_FILE:?Verified private Client settings required}
         target: /app/appsettings.LocalStack.json
         read_only: true
         bind:

@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{8}$')][string]$FixtureId,
-    [ValidateRange(1,2147483647)][int]$EnrollmentAttempt = 1
+    [ValidateRange(1,2147483647)][int]$EnrollmentAttempt = 1,
+    [switch]$AttestNonWorkerOwner
 )
 
 $ErrorActionPreference = 'Stop'
@@ -221,10 +222,114 @@ function Invoke-GenuineEnrollment([string]$Directory,[string]$HelperName) {
     }
 }
 
+function Read-CohortSql([string]$OrganisationId,[string]$OwnerMembershipId) {
+    return (Read-Scanned (Join-Path $PSScriptRoot 'read-client-cohort.sql')).
+        Replace('__ORGANISATION__',$OrganisationId).Replace('__OWNER_MEMBERSHIP__',$OwnerMembershipId).
+        Replace('__MARKER__',$marker)
+}
+function New-AttestedOwnerConfiguration([string]$OriginalSettingsPath,[string]$EnrollmentDirectory) {
+    $cohort = Read-PrivateJson $publicReceiptPath
+    $enrollment = Read-PrivateJson (Join-Path $EnrollmentDirectory 'enrollment-result.json')
+    $bindings = Read-PrivateJson (Join-Path $EnrollmentDirectory 'synthetic-auth-bindings.json')
+    if ($cohort.project -cne $project -or $bindings.project -cne $project -or $enrollment.native -ne 0 -or
+        ($enrollment.lines -join '|') -cne 'ownerA enrollment passed|ownerB enrollment passed|assigned enrollment passed|other enrollment passed|AUTH_BINDINGS_READY' -or
+        $cohort.clients -ne 7 -or $cohort.workers -ne 3 -or $cohort.cases -ne 9) {
+        throw 'MY_CLIENTS_OWNER_FIXTURE_RECEIPTS_REJECTED'
+    }
+    $orgA = Confirm-Guid $bindings.ownerA.organisationId
+    $orgB = Confirm-Guid $bindings.ownerB.organisationId
+    $subject = Confirm-Guid $bindings.ownerA.subjectId
+    $membership = Confirm-Guid $bindings.ownerA.membershipId
+    if ($cohort.organisation.id -cne $orgA -or $orgA -ceq $orgB -or
+        $cohort.organisation.name -cne 'My Clients Fixture Alpha' -or $bindings.ownerA.name -cne $cohort.organisation.name) {
+        throw 'MY_CLIENTS_OWNER_ORGANISATION_REJECTED'
+    }
+    $scope = $clientSettings.MyClientsSyntheticScope
+    if ($scope.Database -cne $clientDb -or $scope.InitializationId -cne $proof -or
+        $scope.InitializationSource -cne $installerSource -or @($scope.Organisations).Count -ne 2 -or
+        @($scope.Organisations | Where-Object {$_.Contains('NonWorkerOwner')}).Count -ne 0) {
+        throw 'MY_CLIENTS_OWNER_PRIOR_SCOPE_REJECTED'
+    }
+
+    $authSql = @'
+DO $fixture$
+BEGIN
+    PERFORM set_config('zeka.organisation_id', '__ORG_A__', true);
+    IF zeka.current_organisation_id() IS DISTINCT FROM '__ORG_A__'::uuid THEN
+        RAISE SQLSTATE 'P5306' USING MESSAGE = 'Synthetic Owner Auth scope rejected';
+    END IF;
+END
+$fixture$;
+SELECT json_build_object('activeOwner',
+    (SELECT count(*) FROM public."OrganisationMemberships" m
+     JOIN public."AspNetUsers" u ON u."Id" = m."UserId"
+     JOIN public."Organisations" o ON o."Id" = m."OrganisationId"
+     JOIN public."PermissionSets" p ON p."Id" = m."PermissionSetId"
+     WHERE m."Id" = '__MEMBERSHIP__'::uuid AND m."UserId" = '__SUBJECT__'::uuid
+       AND m."OrganisationId" = '__ORG_A__'::uuid AND m."Status" = 1
+       AND m."JoinedAtUtc" <= statement_timestamp() AND m."EndedAtUtc" IS NULL AND m."SuspendedAtUtc" IS NULL
+       AND o."Id" = '__ORG_A__'::uuid AND o."OwnerUserId" = m."UserId" AND o."Status" = 2
+       AND o."DisplayName" = 'My Clients Fixture Alpha'
+       AND u."EmailConfirmed" AND u."Status" = 2
+       AND u."NormalizedEmail" ~ '^MY-CLIENTS-__FIXTURE__-OWNERA-[0-9A-F]{12}@EXAMPLE\.INVALID$'
+       AND p."Id" = 'd8eceeeb-b796-4d77-92a5-6a11fab10a01'::uuid AND p."Code" = 'Owner' AND p."IsSystem") = 1);
+'@
+    $authSql = $authSql.Replace('__ORG_A__',$orgA).Replace('__SUBJECT__',$subject).
+        Replace('__MEMBERSHIP__',$membership).Replace('__FIXTURE__',$FixtureId.ToUpperInvariant())
+    $authenticated = Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authPassword $authSql -ReadOnly
+    if (!$authenticated.activeOwner) { throw 'MY_CLIENTS_OWNER_ACTIVE_MEMBERSHIP_REJECTED' }
+
+    $seal = (Read-Scanned (Join-Path $PSScriptRoot 'seal-client-cohort.sql')).
+        Replace('__ORG_A__',$orgA).Replace('__ORG_B__',$orgB).Replace('__MARKER__',$marker)
+    if (!(Invoke-FixtureSql $clientDb 'postgres' $adminPassword $seal -ReadOnly).admitted) {
+        throw 'MY_CLIENTS_OWNER_GLOBAL_COHORT_REJECTED'
+    }
+    $alphaScope = $null
+    foreach ($organisationId in @($orgA,$orgB)) {
+        $entries = @($scope.Organisations | Where-Object {$_.OrganisationId -ceq $organisationId})
+        if ($entries.Count -ne 1 -or $entries[0].Fingerprint -cnotmatch '^[a-f0-9]{64}$') {
+            throw 'MY_CLIENTS_OWNER_TENANT_SCOPE_REJECTED'
+        }
+        $observed = Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientPassword (Read-CohortSql $organisationId $membership) -ReadOnly
+        if ($observed.fingerprint -cne $entries[0].Fingerprint -or !$observed.ownerHasNoStaffProjection) {
+            throw 'MY_CLIENTS_OWNER_FINGERPRINT_OR_STAFF_CONFLICT'
+        }
+        if ($organisationId -ceq $orgA) { $alphaScope = $entries[0] }
+    }
+
+    $originalHash = (Get-FileHash -LiteralPath $OriginalSettingsPath -Algorithm SHA256).Hash
+    $qualifiedPath = Join-Path $root 'settings\client.non-worker-owner.json'
+    $receiptPath = Join-Path $root 'settings\client.non-worker-owner.receipt.json'
+    if (Get-Item -LiteralPath $receiptPath -Force -ErrorAction SilentlyContinue) {
+        throw 'MY_CLIENTS_OWNER_ATTESTATION_ALREADY_EXISTS'
+    }
+    $alphaScope.NonWorkerOwner = [ordered]@{SubjectId=$subject; MembershipId=$membership}
+    Write-NewPrivateFile $qualifiedPath ($clientSettings | ConvertTo-Json -Depth 16)
+    Assert-PrivatePath $OriginalSettingsPath
+    if ((Get-FileHash -LiteralPath $OriginalSettingsPath -Algorithm SHA256).Hash -cne $originalHash) {
+        throw 'MY_CLIENTS_OWNER_ORIGINAL_SETTINGS_DRIFT'
+    }
+    $qualified = Read-PrivateJson $qualifiedPath
+    $confirmed = @($qualified.MyClientsSyntheticScope.Organisations | Where-Object {$_.OrganisationId -ceq $orgA})
+    if ($confirmed.Count -ne 1 -or $confirmed[0].NonWorkerOwner.SubjectId -cne $subject -or
+        $confirmed[0].NonWorkerOwner.MembershipId -cne $membership) {
+        throw 'MY_CLIENTS_OWNER_SETTINGS_READBACK_REJECTED'
+    }
+    $receipt = [ordered]@{
+        project=$project; initializationId=$proof; initializationSource=$installerSource
+        alphaOrganisation=$orgA; activeOwner=$true; noStaffProjection=$true; fingerprintsMatch=$true
+        originalSettingsSha256=$originalHash
+        qualifiedSettingsSha256=(Get-FileHash -LiteralPath $qualifiedPath -Algorithm SHA256).Hash
+    }
+    Write-NewPrivateFile $receiptPath ($receipt | ConvertTo-Json -Depth 4)
+    'MY_CLIENTS_NON_WORKER_OWNER_ATTESTED_READ_ONLY'
+}
+
 try {
     Assert-PrivatePath $root -Directory
-    if ($owner.Name -ine 'DILI_LP\herve' -or (Test-Path -LiteralPath $publicReceiptPath)) {
-        throw 'MY_CLIENTS_FRESH_FIXTURE_REQUIRED'
+    $sealedCohort = Test-Path -LiteralPath $publicReceiptPath -PathType Leaf
+    if ($owner.Name -ine 'DILI_LP\herve' -or $sealedCohort -ne $AttestNonWorkerOwner.IsPresent) {
+        throw 'MY_CLIENTS_FIXTURE_STATE_REJECTED'
     }
     $statePath = Join-Path $root 'infrastructure.json'
     Assert-PrivatePath $statePath
@@ -255,7 +360,9 @@ try {
     $null = Confirm-DatabaseTarget
     $settingsPath = Join-Path $root 'settings\client.json'
     $clientSettings = Read-PrivateJson $settingsPath
-    if ($clientSettings.Contains('MyClientsSyntheticScope')) { throw 'MY_CLIENTS_RUNTIME_ALREADY_ADMITTED' }
+    if ($clientSettings.Contains('MyClientsSyntheticScope') -ne $AttestNonWorkerOwner.IsPresent) {
+        throw 'MY_CLIENTS_RUNTIME_SCOPE_STATE_REJECTED'
+    }
     $authPassword = Read-RolePassword 'auth' 'Default' $authDb 'zeka_auth_runtime'
     $clientPassword = Read-RolePassword 'client' 'ClientApiConnection' $clientDb 'zeka_client_runtime'
     $adminPath = Join-Path $root 'postgres-admin'
@@ -267,6 +374,14 @@ try {
     if (!(Invoke-FixtureSql $authDb 'zeka_auth_runtime' $authPassword $targetProbe -ReadOnly).admitted -or
         !(Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientPassword $targetProbe -ReadOnly).admitted) {
         throw 'MY_CLIENTS_DATABASE_BINDING_REJECTED'
+    }
+
+    $suffix = if ($EnrollmentAttempt -eq 1) { '' } else { "-attempt-$EnrollmentAttempt" }
+    $directory = Join-Path (Join-Path $root ("enrollment" + $suffix)) $project
+    if ($AttestNonWorkerOwner) {
+        $stage = 'non-worker-owner-attestation'
+        New-AttestedOwnerConfiguration $settingsPath $directory
+        return
     }
 
     $stage = 'enrollment-empty-state'
@@ -286,8 +401,6 @@ SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
     }
 
     $stage = 'enrollment'
-    $suffix = if ($EnrollmentAttempt -eq 1) { '' } else { "-attempt-$EnrollmentAttempt" }
-    $directory = Join-Path (Join-Path $root ("enrollment" + $suffix)) $project
     Invoke-GenuineEnrollment $directory ("$project-enrollment" + $suffix)
     $bindings = Read-PrivateJson (Join-Path $directory 'synthetic-auth-bindings.json')
     if ($bindings.project -cne $project) { throw 'MY_CLIENTS_ENROLLMENT_PROJECT_REJECTED' }
@@ -297,8 +410,9 @@ SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
     $ownerB = Confirm-Guid $bindings.ownerB.subjectId
     $assigned = Confirm-Guid $bindings.assigned.subjectId
     $other = Confirm-Guid $bindings.other.subjectId
+    $memberA = Confirm-Guid $bindings.ownerA.membershipId
     $memberB = Confirm-Guid $bindings.ownerB.membershipId
-    if (@($orgA,$orgB,$ownerA,$ownerB,$assigned,$other,$memberB | Select-Object -Unique).Count -ne 7) {
+    if (@($orgA,$orgB,$ownerA,$ownerB,$assigned,$other,$memberA,$memberB | Select-Object -Unique).Count -ne 8) {
         throw 'MY_CLIENTS_ENROLLMENT_IDENTITIES_NOT_DISTINCT'
     }
     'MY_CLIENTS_GENUINE_SYNTHETIC_IDENTITIES_READY'
@@ -328,6 +442,8 @@ SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
         $sql = $clientTemplate.Replace('__ORGANISATION__',$organisationId).Replace('__PRIMARY__',$primary).
             Replace('__SECONDARY__',$secondary).Replace('__IS_ALPHA__',$alpha.ToString().ToLowerInvariant()).
             Replace('__MARKER__',$marker)
+        $sql += [char]10
+        $sql += Read-CohortSql $organisationId $memberA
         $seeded = Invoke-FixtureSql $clientDb 'zeka_client_runtime' $clientPassword $sql
         if ($seeded.fingerprint -cnotmatch '^[a-f0-9]{64}$' -or
             ($alpha -and ($seeded.clients -ne 6 -or $seeded.workers -ne 2 -or $seeded.cases -ne 8)) -or
