@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{8}$')][string]$FixtureId,
-    [Parameter(Mandatory)][ValidateSet('Infrastructure','Tls','Configure','Start')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('Infrastructure','Tls','Configure','Settings','Start')][string]$Stage,
     [ValidatePattern('^sha256:[a-f0-9]{64}$')][string]$SetupImage,
     [ValidatePattern('^[a-f0-9]{40}$')][string]$SetupSource,
     [string]$SetupRepository
@@ -70,11 +70,18 @@ function Resolve-FixtureTemplate([string]$TemplateName, [string]$OutputName) {
     }
     if ($TemplateName -eq 'Configure-BeneficiaryLookupApplications.ps1') {
         $source = $source.Replace('(Join-Path (Split-Path $PSScriptRoot -Parent) ''ocelot.json'')',
-            (As-PowerShellLiteral (Join-Path $deployment 'ocelot.json')))
+            (As-PowerShellLiteral (Join-Path $deployment 'ocelot.json'))).
+            Replace('VerificationKeyFiles=@{my-clients=', "VerificationKeyFiles=@{'my-clients'=")
     }
     if ($TemplateName -eq 'compose.infrastructure.yaml') {
         $source = $source.Replace('image: postgres:17','image: postgres@sha256:5c855ad7b85e68e48a62f34662853f38b57c1c1d80f3a927ab58034fd6d31c5e').
             Replace('image: rabbitmq:3.13.7-management','image: rabbitmq@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69')
+    }
+    if ($OutputName.EndsWith('.ps1',[StringComparison]::OrdinalIgnoreCase)) {
+        $tokens = $null
+        $errors = $null
+        $null = [Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
+        if ($errors.Count -gt 0) { throw "MY_CLIENTS_GENERATED_SCRIPT_INVALID ($OutputName)" }
     }
     $output = Join-Path $plan $OutputName
     if (Test-Path -LiteralPath $output) {
@@ -118,19 +125,39 @@ if ($Stage -eq 'Tls') {
     & $tls -FixtureId $FixtureId
     return
 }
-if ($Stage -eq 'Configure') {
-    if (!$SetupImage -or !$SetupSource) { throw 'MY_CLIENTS_SETUP_IDENTITY_REQUIRED' }
-    $setupDeployment = $deployment
-    if ($SetupRepository) {
-        $setupDeployment = Join-Path ([IO.Path]::GetFullPath($SetupRepository)) 'Deployments\local-stack'
-        if ((git --no-optional-locks -C $SetupRepository rev-parse HEAD) -cne $SetupSource -or $LASTEXITCODE -ne 0 -or
-            (git --no-optional-locks -C $SetupRepository status --porcelain --untracked-files=all)) {
-            throw 'MY_CLIENTS_SETUP_SOURCE_CHECKOUT_REJECTED'
+if ($Stage -in @('Configure','Settings')) {
+    $settings = Resolve-FixtureTemplate 'Configure-BeneficiaryLookupApplications.ps1' 'Configure-MyClientsSettings.ps1'
+    if ($Stage -eq 'Configure') {
+        if (!$SetupImage -or !$SetupSource) { throw 'MY_CLIENTS_SETUP_IDENTITY_REQUIRED' }
+        $setupDeployment = $deployment
+        if ($SetupRepository) {
+            $setupDeployment = Join-Path ([IO.Path]::GetFullPath($SetupRepository)) 'Deployments\local-stack'
+            if ((git --no-optional-locks -C $SetupRepository rev-parse HEAD) -cne $SetupSource -or $LASTEXITCODE -ne 0 -or
+                (git --no-optional-locks -C $SetupRepository status --porcelain --untracked-files=all)) {
+                throw 'MY_CLIENTS_SETUP_SOURCE_CHECKOUT_REJECTED'
+            }
         }
+        $setup = Resolve-FixtureTemplate 'Initialize-BeneficiaryLookupDatabases.ps1' 'Initialize-MyClientsDatabases.ps1'
+        & $setup -FixtureId $FixtureId -SetupImage $SetupImage -SetupSource $SetupSource
     }
-    $setup = Resolve-FixtureTemplate 'Initialize-BeneficiaryLookupDatabases.ps1' 'Initialize-MyClientsDatabases.ps1'
-    $settings = Resolve-FixtureTemplate 'Configure-BeneficiaryLookupApplications.ps1' 'Configure-MyClientsApplications.ps1'
-    & $setup -FixtureId $FixtureId -SetupImage $SetupImage -SetupSource $SetupSource
+
+    $state = ConvertFrom-Json -AsHashtable -InputObject (Read-ScannedFixtureSource (Join-Path $root 'infrastructure.json'))
+    if ($state.fixtureId -cne $FixtureId -or $state.project -cne $project -or $state.engineId -cne $engine) {
+        throw 'MY_CLIENTS_SETTINGS_FIXTURE_REJECTED'
+    }
+    $initializations = foreach ($service in @('auth','client')) {
+        $receiptPath = Join-Path $root "database\$service\results\result.json"
+        $result = ConvertFrom-Json -AsHashtable -InputObject (Read-ScannedFixtureSource $receiptPath)
+        if ($result.status -cne 'INITIALIZED' -or $result.service -cne $service -or
+            $result.database -cne "zeka_m1_$service" -or $result.initializationId -cne $state.initialisationId -or
+            $result.clusterId -cnotmatch '^[0-9]{1,20}$' -or $result.sourceCommit -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'MY_CLIENTS_SETTINGS_INSTALLATION_RECEIPT_REJECTED'
+        }
+        "$($result.clusterId)|$($result.sourceCommit)"
+    }
+    if ($initializations.Count -ne 2 -or $initializations[0] -cne $initializations[1]) {
+        throw 'MY_CLIENTS_SETTINGS_INSTALLATION_IDENTITY_MISMATCH'
+    }
     & $settings -FixtureId $FixtureId
     return
 }

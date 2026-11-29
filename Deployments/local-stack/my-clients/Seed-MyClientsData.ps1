@@ -1,6 +1,9 @@
 #requires -Version 7.4
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{8}$')][string]$FixtureId)
+param(
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{8}$')][string]$FixtureId,
+    [ValidateRange(1,2147483647)][int]$EnrollmentAttempt = 1
+)
 
 $ErrorActionPreference = 'Stop'
 $project = "zeka-my-clients-$FixtureId"
@@ -166,7 +169,7 @@ $guard$;
         $stdin = $Credential = $output = $null
     }
 }
-function Invoke-GenuineEnrollment([string]$Directory) {
+function Invoke-GenuineEnrollment([string]$Directory,[string]$HelperName) {
     $template = Join-Path (Split-Path $PSScriptRoot -Parent) 'beneficiary-lookup\Enroll-BeneficiaryLookupSyntheticAccounts.cjs'
     $source = (Read-Scanned $template).Replace('mvp02.zeka-m1.test',$zone).Replace('24446','24447').
         Replace('http://127.0.0.1:18025','http://mailpit:8025').Replace('mvp02','my-clients').
@@ -196,11 +199,26 @@ function Invoke-GenuineEnrollment([string]$Directory) {
     $runner = Join-Path $Directory 'enroll.cjs'
     Write-NewPrivateFile $runner $source
     $null = Read-Scanned $runner
-    $null = Invoke-LocalDocker @('run','--pull','never','--name',"$project-enrollment",
+    $arguments = @('run','--pull','never','--name',$HelperName,
         '--label',"com.diliwo.zeka.my-clients=$FixtureId",'--network',$network,'--read-only','--cap-drop','ALL',
         '--security-opt','no-new-privileges=true','--log-driver','none','--tmpfs','/tmp:rw,nosuid,nodev,size=64m',
-        '--mount',"type=bind,src=$Directory,dst=/work/$project", '--user','0:0',
-        $helperImage,'node',"/work/$project/enroll.cjs","/work/$project")
+        '--mount',"type=bind,src=$Directory,dst=/work/$project",'--user','0:0','--entrypoint','node',
+        $helperImage,"/work/$project/enroll.cjs","/work/$project")
+    $output = @(& docker --context default @arguments 2>&1)
+    $native = $LASTEXITCODE
+    $safeOutput = foreach ($entry in $output) {
+        $line = [string]$entry
+        if ($line -cmatch '^(AUTH_BINDINGS_READY|(?:ownerA|ownerB|assigned|other) enrollment passed)$' -or
+            $line -cmatch '^My Clients synthetic enrollment stopped at (?:initialize|gateway-auth-preflight|mailpit-preflight|write-bindings|(?:ownerA|ownerB|assigned|other)/(?:registration|mail-verification|sign-in|organisation-creation))(?: \((?:Unexpected response [0-9]{3}, expected [0-9]{3}|[A-Z_0-9]+)\)){0,2}$') {
+            $line
+        }
+    }
+    Write-NewPrivateFile (Join-Path $Directory 'enrollment-result.json') (
+        [ordered]@{native=$native;lines=@($safeOutput)} | ConvertTo-Json -Compress)
+    if ($native -ne 0) { throw "MY_CLIENTS_ENROLLMENT_FAILED (native $native)" }
+    if (@($safeOutput | Where-Object {$_ -ceq 'AUTH_BINDINGS_READY'}).Count -ne 1) {
+        throw 'MY_CLIENTS_ENROLLMENT_RECEIPT_REJECTED'
+    }
 }
 
 try {
@@ -251,9 +269,26 @@ try {
         throw 'MY_CLIENTS_DATABASE_BINDING_REJECTED'
     }
 
+    $stage = 'enrollment-empty-state'
+    $authEmpty = @'
+SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."AspNetUsers")
+    AND NOT EXISTS (SELECT FROM public."Organisations")
+    AND NOT EXISTS (SELECT FROM public."OrganisationMemberships"));
+'@
+    $clientEmpty = @'
+SELECT json_build_object('empty', NOT EXISTS (SELECT FROM public."Clients")
+    AND NOT EXISTS (SELECT FROM public."SocialWorkers")
+    AND NOT EXISTS (SELECT FROM public."SocialCases"));
+'@
+    if (!(Invoke-FixtureSql $authDb 'postgres' $adminPassword $authEmpty -ReadOnly).empty -or
+        !(Invoke-FixtureSql $clientDb 'postgres' $adminPassword $clientEmpty -ReadOnly).empty) {
+        throw 'MY_CLIENTS_ENROLLMENT_DATA_ALREADY_PRESENT'
+    }
+
     $stage = 'enrollment'
-    $directory = Join-Path (Join-Path $root 'enrollment') $project
-    Invoke-GenuineEnrollment $directory
+    $suffix = if ($EnrollmentAttempt -eq 1) { '' } else { "-attempt-$EnrollmentAttempt" }
+    $directory = Join-Path (Join-Path $root ("enrollment" + $suffix)) $project
+    Invoke-GenuineEnrollment $directory ("$project-enrollment" + $suffix)
     $bindings = Read-PrivateJson (Join-Path $directory 'synthetic-auth-bindings.json')
     if ($bindings.project -cne $project) { throw 'MY_CLIENTS_ENROLLMENT_PROJECT_REJECTED' }
     $orgA = Confirm-Guid $bindings.ownerA.organisationId
