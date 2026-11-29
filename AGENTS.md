@@ -10,6 +10,10 @@ Windows **Codex** implements and tests; **Chief** reviews the finished PR once a
 
 Within the approved outcome, favor the smallest secure maintainable implementation. Inspect the relevant source, tests and accepted ADRs; use standard engineering approaches and existing test fixtures. Diagnose and correct routine failures without asking for reauthorization on every iteration. Track unrelated discovered defects separately; never silently expand the product outcome.
 
+## Feature artifact naming
+
+Name feature files and directories after their business capability, such as `beneficiary-lookup`. Use the repository’s normal casing for scripts and tests. Keep milestone and issue IDs in planning and traceability text. Preserve established runtime identifiers and required CI check names when renaming source files.
+
 ## Architecture and security boundaries
 
 ## Architecture baseline

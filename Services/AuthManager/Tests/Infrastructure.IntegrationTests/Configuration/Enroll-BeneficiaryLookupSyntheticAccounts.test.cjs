@@ -188,7 +188,7 @@ function installFixtureTransport({ scenario, canary, subjects, organisations, me
 }
 
 function execute(t, scenario, flags = []) {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'zeka-mvp02-enrollment-'));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'zeka-beneficiary-lookup-enrollment-'));
   const root = path.join(scratch, project);
   const tls = path.join(root, 'tls');
   fs.mkdirSync(root);
@@ -222,7 +222,7 @@ function execute(t, scenario, flags = []) {
     })));
     fs.writeFileSync(accounts, previous);
   }
-  const source = path.resolve(__dirname, '../../../../../Deployments/local-stack/mvp02/Enroll-Mvp02SyntheticAccounts.cjs');
+  const source = path.resolve(__dirname, '../../../../../Deployments/local-stack/beneficiary-lookup/Enroll-BeneficiaryLookupSyntheticAccounts.cjs');
   const result = spawnSync(process.execPath, ['--require', __filename, source, root, ...flags], {
     cwd: scratch,
     env: {

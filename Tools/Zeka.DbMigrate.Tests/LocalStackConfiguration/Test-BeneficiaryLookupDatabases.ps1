@@ -1,8 +1,8 @@
 # Runs the real seeder with protected synthetic files and exact in-process command doubles.
 function Test-Mvp02Databases([string]$SourceRoot, [string]$PrivateRoot) {
     $ErrorActionPreference = 'Stop'
-    $seed = Join-Path $SourceRoot 'Deployments/local-stack/mvp02/Seed-Mvp02Beneficiaries.ps1'
-    $enrollment = Join-Path (Split-Path -Parent $seed) 'Enroll-Mvp02SyntheticAccounts.cjs'
+    $seed = Join-Path $SourceRoot 'Deployments/local-stack/beneficiary-lookup/Seed-BeneficiaryLookupData.ps1'
+    $enrollment = Join-Path (Split-Path -Parent $seed) 'Enroll-BeneficiaryLookupSyntheticAccounts.cjs'
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
     $postgres = 'a' * 64
@@ -382,7 +382,7 @@ function Test-Mvp02DatabaseInitialization([string]$SourceRoot, [string]$PrivateR
     }
 
     try {
-        $init = Join-Path $SourceRoot 'Deployments/local-stack/mvp02/Initialize-Mvp02Databases.ps1'
+        $init = Join-Path $SourceRoot 'Deployments/local-stack/beneficiary-lookup/Initialize-BeneficiaryLookupDatabases.ps1'
         # Values satisfy the original argument types only. Dot source defines functions and performs no setup.
         . $init -FixtureId '00000000' -SetupImage $image -SetupSource $source
         Require-InitializationCondition ($null -eq $initialization.Calls) 'MVP02_TEST_DOT_SOURCE_PERFORMED_SETUP'

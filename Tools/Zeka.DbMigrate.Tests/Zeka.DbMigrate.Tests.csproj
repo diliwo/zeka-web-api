@@ -31,7 +31,7 @@
     <Content Include="LocalStackConfiguration/Test-AuthHttpsConfiguration.ps1" />
     <Content Include="LocalStackConfiguration/PowerShellCoverageChild.ps1" />
     <Content Include="LocalStackConfiguration/Test-PowerShellCoverageChild.ps1" />
-    <Content Include="LocalStackConfiguration/Test-Mvp02Coverage.ps1" />
-    <Content Include="LocalStackConfiguration/Test-Mvp02Databases.ps1" />
+    <Content Include="LocalStackConfiguration/Test-BeneficiaryLookupCoverage.ps1" />
+    <Content Include="LocalStackConfiguration/Test-BeneficiaryLookupDatabases.ps1" />
   </ItemGroup>
 </Project>

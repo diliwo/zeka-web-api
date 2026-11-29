@@ -17,7 +17,7 @@ function Assert-Mvp02Refused([string]$Code, [scriptblock]$Action) {
 }
 
 function Test-Mvp02ApplicationSetup([string]$SourceRoot, [string]$PrivateRoot) {
-    $source = Join-Path $SourceRoot 'Deployments/local-stack/mvp02'
+    $source = Join-Path $SourceRoot 'Deployments/local-stack/beneficiary-lookup'
     $id = 'ad492f10'
     $project = "zeka-mvp02-$id"
     $root = Join-Path $PrivateRoot $project
@@ -133,7 +133,7 @@ function Test-Mvp02ApplicationSetup([string]$SourceRoot, [string]$PrivateRoot) {
         else { [pscustomobject]@{DestinationPrefix='10.73.1.0/24'} }
     }
 
-    foreach ($name in @('Start-Mvp02Infrastructure','New-Mvp02Tls','Configure-Mvp02Applications','Start-Mvp02Applications')) {
+    foreach ($name in @('Start-BeneficiaryLookupInfrastructure','New-BeneficiaryLookupTls','Configure-BeneficiaryLookupApplications','Start-BeneficiaryLookupApplications')) {
         . (Join-Path $source ($name + '.ps1')) -FixtureId $id
     }
     $infra = { Start-Mvp02FixtureInfrastructure -FixtureId $id -PrivateRoot $root -OwnerSid $ownerSid }
@@ -210,19 +210,19 @@ Set-Acl -LiteralPath $privateRoot -AclObject $security
 
 . (Join-Path $PSScriptRoot 'PowerShellLineCoverage.ps1')
 $sources = @(
-    'Configure-Mvp02Applications.ps1', 'Initialize-Mvp02Databases.ps1', 'New-Mvp02Tls.ps1',
-    'Seed-Mvp02Beneficiaries.ps1', 'Start-Mvp02Applications.ps1', 'Start-Mvp02Infrastructure.ps1'
-) | ForEach-Object { "Deployments/local-stack/mvp02/$_" }
+    'Configure-BeneficiaryLookupApplications.ps1', 'Initialize-BeneficiaryLookupDatabases.ps1', 'New-BeneficiaryLookupTls.ps1',
+    'Seed-BeneficiaryLookupData.ps1', 'Start-BeneficiaryLookupApplications.ps1', 'Start-BeneficiaryLookupInfrastructure.ps1'
+) | ForEach-Object { "Deployments/local-stack/beneficiary-lookup/$_" }
 try {
     foreach ($source in $sources) {
         $null = @(sonar analyze secrets (Join-Path $sourceRoot $source) 2>&1)
         if ($LASTEXITCODE -ne 0) { throw 'MVP02_TEST_SOURCE_SCAN_REJECTED' }
     }
     $collector = @{
-        SourceRoot=$sourceRoot; SourceFile=$sources; ReportFile=(Join-Path $directory 'mvp02-coverage.xml')
+        SourceRoot=$sourceRoot; SourceFile=$sources; ReportFile=(Join-Path $directory 'beneficiary-lookup-coverage.xml')
         TestAction={
             Test-Mvp02ApplicationSetup -SourceRoot $sourceRoot -PrivateRoot $privateRoot
-            $databaseTests = Join-Path $PSScriptRoot 'Test-Mvp02Databases.ps1'
+            $databaseTests = Join-Path $PSScriptRoot 'Test-BeneficiaryLookupDatabases.ps1'
             . $databaseTests
             Test-Mvp02Databases -SourceRoot $sourceRoot -PrivateRoot $privateRoot
         }
@@ -230,7 +230,7 @@ try {
     $sourceHashes = Invoke-PowerShellLineCoverage @collector
     $revision = (git --no-optional-locks -C $sourceRoot rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $revision -cnotmatch '^[a-f0-9]{40}$') { throw 'MVP02_TEST_SOURCE_IDENTITY_UNAVAILABLE' }
-    [IO.File]::WriteAllText((Join-Path $directory 'mvp02-source.json'),
+    [IO.File]::WriteAllText((Join-Path $directory 'beneficiary-lookup-source.json'),
         (@{revision=$revision;sources=@($sourceHashes)} | ConvertTo-Json -Depth 5))
     Write-Output 'MVP02 Windows synthetic configuration, TLS and private orchestration tests passed.'
 } finally {

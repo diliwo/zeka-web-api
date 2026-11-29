@@ -417,7 +417,7 @@ try {
     }
     if ($Enroll) {
         $stage = 'enroll'
-        $runner = Join-Path $PSScriptRoot 'Enroll-Mvp02SyntheticAccounts.cjs'
+        $runner = Join-Path $PSScriptRoot 'Enroll-BeneficiaryLookupSyntheticAccounts.cjs'
         $scan = & sonar analyze secrets $runner 2>&1
         if ($LASTEXITCODE -ne 0 -or ($scan | Out-String) -match '\b[A-Za-z][A-Za-z0-9_-]*:S\d+\b') {
             throw 'Auth enrollment runner secret scan did not pass'
