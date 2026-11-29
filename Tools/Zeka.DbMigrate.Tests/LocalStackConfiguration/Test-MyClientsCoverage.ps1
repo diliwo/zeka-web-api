@@ -15,6 +15,146 @@ function Assert-MyClientsCoverageRefusal([string]$Code, [scriptblock]$Action) {
     throw "MY_CLIENTS_TEST_EXPECTED_REFUSAL ($Code)"
 }
 
+function Initialize-MyClientsCoverageOwnership {
+    if ('Zeka.Tests.MyClientsCoverageOwnership' -as [type]) { return }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+
+namespace Zeka.Tests
+{
+    public static class MyClientsCoverageOwnership
+    {
+        private const int TokenOwnerInformation = 4;
+        private const int SecurityImpersonation = 2;
+        private const int TokenImpersonation = 2;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeTokenOwner
+        {
+            public IntPtr Sid;
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DuplicateTokenEx(SafeAccessTokenHandle existingToken,
+            uint desiredAccess, IntPtr tokenAttributes, int impersonationLevel,
+            int tokenType, out IntPtr duplicate);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetTokenInformation(SafeAccessTokenHandle token,
+            int informationClass, ref NativeTokenOwner owner, uint informationLength);
+
+        public static void Run(Action action)
+        {
+            using var before = WindowsIdentity.GetCurrent();
+            var user = before.User;
+            var defaultOwner = before.Owner;
+            if (user is null || defaultOwner is null)
+                throw new InvalidOperationException("MY_CLIENTS_TEST_TOKEN_IDENTITY_UNAVAILABLE");
+
+            try
+            {
+                using var original = WindowsIdentity.GetCurrent(TokenAccessLevels.Query |
+                    TokenAccessLevels.Duplicate | TokenAccessLevels.Impersonate | TokenAccessLevels.AdjustDefault);
+                if (!user.Equals(original.User) || !defaultOwner.Equals(original.Owner))
+                    throw new InvalidOperationException("MY_CLIENTS_TEST_TOKEN_IDENTITY_DRIFT");
+
+                if (!DuplicateTokenEx(original.AccessToken, 0, IntPtr.Zero, SecurityImpersonation,
+                    TokenImpersonation, out var handle))
+                    throw new InvalidOperationException("MY_CLIENTS_TEST_TOKEN_DUPLICATE_FAILED (" +
+                        Marshal.GetLastWin32Error() + ")");
+
+                using var duplicate = new SafeAccessTokenHandle(handle);
+                SetFileOwner(duplicate, user);
+                WindowsIdentity.RunImpersonated(duplicate, () =>
+                {
+                    using var current = WindowsIdentity.GetCurrent();
+                    if (!user.Equals(current.User) || !user.Equals(current.Owner))
+                        throw new InvalidOperationException("MY_CLIENTS_TEST_TOKEN_SCOPE_REJECTED");
+
+                    action();
+                });
+            }
+            finally
+            {
+                using var after = WindowsIdentity.GetCurrent();
+                if (!user.Equals(after.User) || !defaultOwner.Equals(after.Owner) ||
+                    after.ImpersonationLevel != before.ImpersonationLevel)
+                    throw new InvalidOperationException("MY_CLIENTS_TEST_TOKEN_RESTORE_REJECTED");
+            }
+        }
+
+        private static void SetFileOwner(SafeAccessTokenHandle duplicate, SecurityIdentifier user)
+        {
+            var binary = new byte[user.BinaryLength];
+            user.GetBinaryForm(binary, 0);
+            var buffer = Marshal.AllocHGlobal(binary.Length);
+            try
+            {
+                Marshal.Copy(binary, 0, buffer, binary.Length);
+                var owner = new NativeTokenOwner { Sid = buffer };
+                if (!SetTokenInformation(duplicate, TokenOwnerInformation, ref owner,
+                    (uint)Marshal.SizeOf<NativeTokenOwner>()))
+                    throw new InvalidOperationException("MY_CLIENTS_TEST_TOKEN_OWNER_FAILED (" +
+                        Marshal.GetLastWin32Error() + ")");
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+    }
+}
+'@
+}
+
+function Assert-MyClientsCoverageAclRefusals([string]$FixtureRoot, [Security.Principal.WindowsIdentity]$Operator) {
+    $testGroup = [Security.Principal.SecurityIdentifier]::new('S-1-5-11')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $principal = [Security.Principal.WindowsPrincipal]::new($Operator)
+    Assert-MyClientsCoverage ($Operator.User -ne $testGroup -and $principal.IsInRole($testGroup)) 'negative-acl-test-group'
+
+    foreach ($case in @(
+        @{ Name = 'wrong-owner'; Expected = $testGroup; Grants = @($testGroup, $system)
+            OwnerMatch = $false; UnexpectedAllow = $false }
+        @{ Name = 'untrusted-allow'; Expected = $Operator.User; Grants = @($Operator.User, $system, $testGroup)
+            OwnerMatch = $true; UnexpectedAllow = $true }
+    )) {
+        # Each canary contains an empty object and has no descendants or fixture settings.
+        $canary = Join-Path $FixtureRoot ($case.Name + '.json')
+        [IO.File]::WriteAllText($canary, '{}')
+        $acl = [Security.AccessControl.FileSecurity]::new()
+        $acl.SetOwner($Operator.User)
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($sid in $case.Grants) {
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'Read', 'Allow'))
+        }
+        Set-Acl -LiteralPath $canary -AclObject $acl
+
+        $actual = Get-Acl -LiteralPath $canary
+        $sidType = [Security.Principal.SecurityIdentifier]
+        $trusted = @($case.Expected.Value, $system.Value)
+        $actualOwnerMatch = $actual.GetOwner($sidType) -eq $case.Expected
+        $actualUnexpectedAllow = @($actual.GetAccessRules($true, $true, $sidType) | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted
+        }).Count -gt 0
+        Assert-MyClientsCoverage ($actualOwnerMatch -eq $case.OwnerMatch -and
+            $actualUnexpectedAllow -eq $case.UnexpectedAllow) ($case.Name + '-exclusive-acl-predicate')
+
+        & {
+            $owner = [pscustomobject]@{ User = $case.Expected }
+            $null = Assert-MyClientsCoverageRefusal 'MY_CLIENTS_SETTINGS_ACL_REJECTED' {
+                Assert-ProtectedSettingsEntry $canary $false
+            }
+        }
+    }
+}
+
 function New-MyClientsCoveragePrivateDirectory([string]$Path, [Security.Principal.WindowsIdentity]$Operator) {
     Assert-MyClientsCoverage (!(Test-Path -LiteralPath $Path)) 'fresh-private-directory'
     [IO.Directory]::CreateDirectory($Path) | Out-Null
@@ -145,20 +285,10 @@ function Test-MyClientsApplicationCoverage(
     }
 
     . (Join-Path $Deployment 'my-clients/Start-MyClientsApplications.ps1') -FixtureId $fixtureId
-    foreach ($entry in @(
-        @{ Name = 'fixture-directory'; Path = $fixtureRoot; Directory = $true }
-        @{ Name = 'settings-file'; Path = $settings; Directory = $false }
-    )) {
-        $acl = Get-Acl -LiteralPath $entry.Path
-        $sidType = [Security.Principal.SecurityIdentifier]
-        $ownerMatch = $acl.GetOwner($sidType) -eq $owner.User
-        $trusted = @($owner.User.Value, 'S-1-5-18')
-        $unexpectedAllow = @($acl.GetAccessRules($true, $true, $sidType) | Where-Object {
-            $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted
-        }).Count -gt 0
-        Write-Host "MY_CLIENTS_TEST_ACL entry=$($entry.Name) ownerMatch=$ownerMatch unexpectedAllow=$unexpectedAllow"
-        Assert-ProtectedSettingsEntry $entry.Path $entry.Directory
-    }
+    Assert-ProtectedSettingsEntry $fixtureRoot $true
+    Assert-ProtectedSettingsEntry ([IO.Path]::GetDirectoryName($settings)) $true
+    Assert-ProtectedSettingsEntry $settings $false
+    Assert-MyClientsCoverageAclRefusals $fixtureRoot $Operator
     $null = Assert-MyClientsCoverageRefusal 'MY_CLIENTS_SETTINGS_PATH_REJECTED' { Assert-ProtectedSettingsEntry $settings $true }
     Assert-MyClientsCoverage ((Get-FixtureSettingsMount $clientPath) -ceq $expectedMount -and
         (Get-ObservedClientMount $clientId) -ceq $expectedMount) 'read-only-client-settings-mount'
@@ -358,7 +488,9 @@ function Test-MyClientsSeedCoverage(
 
     $receipt = New-AttestedOwnerConfiguration $clientConfig $enrollment
     $outputDirectory = Join-Path $root 'settings'
-    $attestation = [IO.File]::ReadAllText((Join-Path $outputDirectory 'client.non-worker-owner.receipt.json'))
+    $attestationPath = Join-Path $outputDirectory 'client.non-worker-owner.receipt.json'
+    Assert-PrivatePath $attestationPath
+    $attestation = [IO.File]::ReadAllText($attestationPath)
     $qualifier = Read-PrivateJson (Join-Path $outputDirectory 'client.non-worker-owner.json')
     Assert-MyClientsCoverage ($receipt -ceq 'MY_CLIENTS_NON_WORKER_OWNER_ATTESTED_READ_ONLY' -and $calls.Sql.Count -eq 4 -and
         (Get-FileHash -LiteralPath $clientConfig -Algorithm SHA256).Hash -ceq $originalHash -and
@@ -372,16 +504,23 @@ function Test-MyClientsSeedCoverage(
 function Test-MyClientsCoverage([string]$SourceRoot, [string]$PrivateRoot) {
     $deployment = Join-Path $SourceRoot 'Deployments/local-stack'
     $engine = '0b62f5ec-15d9-4e4b-a450-817d52378eef'
-    $operator = [Security.Principal.WindowsIdentity]::GetCurrent()
-    try {
-        foreach ($scenario in @('planner', 'applications', 'seed')) {
-            $caseRoot = Join-Path $PrivateRoot ('my-clients-' + $scenario)
-            New-MyClientsCoveragePrivateDirectory $caseRoot $operator
-            switch ($scenario) {
-                'planner' { Test-MyClientsFixturePlanCoverage $deployment $caseRoot $operator }
-                'applications' { Test-MyClientsApplicationCoverage $deployment $caseRoot $operator }
-                'seed' { Test-MyClientsSeedCoverage $deployment $caseRoot $engine $operator }
+
+    # Windows inherits the DACL but gets the owner of new entries from the creating token.
+    # Keep the test thread on the same user and set only the duplicate's default owner.
+    Initialize-MyClientsCoverageOwnership
+    [Zeka.Tests.MyClientsCoverageOwnership]::Run([Action]{
+        $operator = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            Assert-MyClientsCoverage ($operator.Owner -eq $operator.User) 'scratch-default-owner-is-current-user'
+            foreach ($scenario in @('planner', 'applications', 'seed')) {
+                $caseRoot = Join-Path $PrivateRoot ('my-clients-' + $scenario)
+                New-MyClientsCoveragePrivateDirectory $caseRoot $operator
+                switch ($scenario) {
+                    'planner' { Test-MyClientsFixturePlanCoverage $deployment $caseRoot $operator }
+                    'applications' { Test-MyClientsApplicationCoverage $deployment $caseRoot $operator }
+                    'seed' { Test-MyClientsSeedCoverage $deployment $caseRoot $engine $operator }
+                }
             }
-        }
-    } finally { $operator.Dispose() }
+        } finally { $operator.Dispose() }
+    })
 }
