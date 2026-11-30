@@ -150,6 +150,59 @@ public sealed class TenantHttpTests
         Assert.ThrowsAny<InvalidOperationException>(() => scope.Current);
     }
 
+    [Theory]
+    [InlineData("Clients.ManageAssignments", true)]
+    [InlineData("Clients.EditAll", false)]
+    [InlineData("Clients.manageAssignments", false)]
+    public async Task Assignment_permission_requires_the_exact_effective_Auth_grant(string code, bool authorized)
+    {
+        var organisation = Guid.NewGuid();
+        var membership = Guid.NewGuid();
+        var calls = 0;
+        using var http = new HttpClient(new ResponseHandler(request =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal($"/api/v1/tenant-access/{organisation:D}", request.RequestUri!.AbsolutePath);
+            return new(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new
+                {
+                    ContractVersion = 1,
+                    SubjectId = "subject",
+                    OrganisationId = organisation,
+                    OrganisationMembershipId = membership,
+                    DecisionVersion = "1",
+                    ObservedAtUtc = DateTimeOffset.UtcNow,
+                    EffectivePermissionCodes = new[] { code }
+                })
+            };
+        })) { BaseAddress = new("https://auth.invalid/") };
+        var scope = new TenantContextScope();
+        var operation = new TenantOperation(new CurrentTenantAccessClient(http, new Credential()),
+            new Identity("subject", organisation), scope, scope);
+        var permission = new RequiresTenantPermissionAttribute("Clients.ManageAssignments");
+
+        if (authorized)
+        {
+            await operation.AuthorizeAsync(permission, default);
+            Assert.Equal(membership, operation.MembershipId);
+            Assert.Equal(organisation, scope.Current.OrganisationId.Value);
+            Assert.Equal("subject", scope.Current.SubjectId);
+            Assert.False(operation.CanEditAll);
+            Assert.False(operation.CanEditAssigned);
+        }
+        else
+        {
+            var denied = await Assert.ThrowsAsync<TenantAccessException>(() =>
+                operation.AuthorizeAsync(permission, default));
+            Assert.Equal(AccessFailure.Denied, denied.Failure);
+            Assert.ThrowsAny<InvalidOperationException>(() => scope.Current);
+        }
+
+        Assert.Equal(1, calls);
+    }
+
     [Fact]
     public async Task Overall_deadline_exhaustion_prevents_another_attempt()
     {

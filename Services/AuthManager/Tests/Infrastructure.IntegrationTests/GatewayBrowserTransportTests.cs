@@ -76,7 +76,9 @@ public sealed class GatewayBrowserTransportTests(PostgreSqlFixture postgres, ITe
             using var json = JsonDocument.Parse(await selected.Content.ReadAsStringAsync());
             Assert.Equal(host.Beta, json.RootElement.GetProperty("organisationId").GetGuid());
             Assert.NotEqual(Guid.Empty, json.RootElement.GetProperty("organisationMembershipId").GetGuid());
-            Assert.NotEmpty(json.RootElement.GetProperty("effectivePermissionCodes").EnumerateArray());
+            var permissions = json.RootElement.GetProperty("effectivePermissionCodes").EnumerateArray();
+            Assert.NotEmpty(permissions);
+            Assert.Equal(user == "ada", permissions.Any(code => code.ValueEquals("Clients.ManageAssignments")));
         }
         using (var denied = await host.GetAsync("/api/v1/tenant-access/" + Guid.NewGuid(), token))
             await Error(denied, HttpStatusCode.Forbidden);

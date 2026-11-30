@@ -15,9 +15,13 @@ public sealed class TenantPermissionTests
     [InlineData("Owner", "Clients.ViewAssigned,Clients.ViewAll,Clients.Create,Clients.EditAssigned,Clients.EditAll,Clients.Delete,Clients.ImportExport,TeamConfiguration.View,TeamConfiguration.ManageTeams,TeamConfiguration.ManageStaffProfiles,TeamConfiguration.ManageMemberships,Partners.View,Partners.Manage,Partners.Delete,PartnerDocuments.View,PartnerDocuments.Import,PartnerDocuments.Delete,ReferenceData.View,Organisations.Export,Organisations.Close")]
     public void Grants_match_the_accepted_product_matrix_exactly(string role, string expected)
     {
-        TenantPermissions.Resolve(role).Should().BeEquivalentTo(expected.Split(','));
+        var legacyGrants = expected.Split(',');
+        TenantPermissions.Resolve(role).Should().BeEquivalentTo(legacyGrants);
         var profile = PermissionSet.SystemPermissionSets.Single(value => value.Code == role);
-        TenantPermissions.Resolve(profile.Id, role).Should().BeEquivalentTo(expected.Split(','));
+        var effectiveGrants = role is "Owner" or "Admin"
+            ? legacyGrants.Append(TenantPermissions.ClientManageAssignments)
+            : legacyGrants;
+        TenantPermissions.Resolve(profile.Id, role).Should().BeEquivalentTo(effectiveGrants);
     }
 
     [Theory]
@@ -64,6 +68,33 @@ public sealed class TenantPermissionTests
     [InlineData("ReferenceData.View")]
     public void Worker_profile_cannot_receive_explicit_grants(string permission)
         => TenantPermissions.IsExplicitGrantAllowed(PermissionSet.StaffProjectionWorkerCode, permission).Should().BeFalse();
+
+    [Fact]
+    public void Assignment_authority_requires_a_matching_system_role_id_and_code()
+    {
+        const string capability = "Clients.ManageAssignments";
+        TenantPermissions.IsKnown(capability).Should().BeTrue();
+        TenantPermissions.IsKnown("clients.manageassignments").Should().BeFalse();
+
+        TenantPermissions.Resolve(PermissionSet.OrganisationOwnerId, "Admin").Should().NotContain(capability);
+        TenantPermissions.Resolve(PermissionSet.OrganisationAdministratorId, "Owner").Should().NotContain(capability);
+        TenantPermissions.Resolve(PermissionSet.EditorId, "Owner").Should().NotContain(capability);
+        TenantPermissions.Resolve(PermissionSet.ViewerId, "Admin").Should().NotContain(capability);
+        TenantPermissions.Resolve(Guid.NewGuid(), "Owner").Should().NotContain(capability);
+        TenantPermissions.Resolve(Guid.NewGuid(), "Admin").Should().NotContain(capability);
+        TenantPermissions.Resolve(PermissionSet.OrganisationOwnerId, "owner").Should().BeNull();
+        TenantPermissions.Resolve(PermissionSet.OrganisationAdministratorId, "admin").Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("Owner")]
+    [InlineData("Admin")]
+    [InlineData("Editor")]
+    [InlineData("Viewer")]
+    [InlineData("Custom")]
+    [InlineData(PermissionSet.StaffProjectionWorkerCode)]
+    public void Assignment_authority_cannot_be_delegated(string role)
+        => TenantPermissions.IsExplicitGrantAllowed(role, "Clients.ManageAssignments").Should().BeFalse();
 
     [Fact]
     public void Tenant_roles_never_grant_platform_reference_mutation()

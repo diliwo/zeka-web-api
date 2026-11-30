@@ -21,12 +21,15 @@ public sealed partial class DossierLookupHttpTests
     // route, MediatR policies, tenant runtime role, and PostgreSQL writes remain real.
     [Theory]
     [Trait("Slice", "SocialCaseNoteHttp")]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
     public async Task SocialCaseNote_WithSubstitutedAuth_PersistsOnlyNoteWithExactBoundsAndInvalidLegacyNiss(
-        bool assignedOnly, bool bounded)
+        bool assignedOnly, bool bounded, bool manageAssignments)
     {
         var access = NoteAccess(assignedOnly);
+        if (manageAssignments)
+            access.Permissions = ["Clients.EditAll", "Clients.ManageAssignments"];
         var before = await SeedSupportNoteAsync(access.Organisation, access.Membership, bounded);
         Assert.Equal(DateTimeKind.Unspecified, before.Start.Kind);
         Assert.Equal(0L, before.Start.Ticks % 10);
@@ -179,14 +182,17 @@ public sealed partial class DossierLookupHttpTests
 
     [Theory]
     [Trait("Slice", "SocialCaseNoteHttp")]
-    [InlineData(true)]
-    [InlineData(false)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
     public async Task SocialCaseNote_WithSubstitutedAuth_FencesCreateCloseAndRepeatedDelete(
-        bool assignedOnly)
+        bool assignedOnly, bool manageAssignments)
     {
         var access = NoteAccess(assignedOnly);
         if (!assignedOnly)
-            access.Permissions = ["Clients.EditAll", "Clients.Delete"];
+            access.Permissions = manageAssignments
+                ? ["Clients.EditAll", "Clients.Delete", "Clients.ManageAssignments"]
+                : ["Clients.EditAll", "Clients.Delete"];
         var before = await SeedSupportNoteAsync(access.Organisation, access.Membership);
         await using var app = await Host(access);
         using var http = Client(app, access.Organisation);
@@ -214,6 +220,7 @@ public sealed partial class DossierLookupHttpTests
             }
         }
 
+        Assert.Equal(4, access.Calls);
         Assert.Equal(before, await ReadSupportNoteAsync(access.Organisation, before.Id));
     }
 

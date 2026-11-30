@@ -142,7 +142,7 @@ public static class PermissionCatalogue
     private static readonly FrozenSet<string> Known = new[]
     {
         "Clients.ViewAssigned", "Clients.ViewAll", "Clients.Create", "Clients.EditAssigned",
-        "Clients.EditAll", "Clients.Delete", "Clients.ImportExport", "TeamConfiguration.View",
+        "Clients.EditAll", "Clients.Delete", "Clients.ImportExport", "Clients.ManageAssignments", "TeamConfiguration.View",
         "TeamConfiguration.ManageTeams", "TeamConfiguration.ManageStaffProfiles",
         "TeamConfiguration.ManageMemberships", "Partners.View", "Partners.Manage", "Partners.Delete",
         "PartnerDocuments.View", "PartnerDocuments.Import", "PartnerDocuments.Delete", "ReferenceData.View"

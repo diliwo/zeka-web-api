@@ -20,6 +20,7 @@ public sealed class CurrentTenantAccessTests : IAsyncLifetime
     [Theory]
     [InlineData("membership")] [InlineData("organisation")] [InlineData("user")]
     [InlineData("lockout")] [InlineData("confirmation")] [InlineData("permission")]
+    [InlineData("editor")] [InlineData("viewer")] [InlineData("non-system")]
     public async Task Each_call_observes_current_authoritative_state_and_never_reuses_a_positive_decision(string revoked)
     {
         var options = new DbContextOptionsBuilder<AuthDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
@@ -43,6 +44,7 @@ public sealed class CurrentTenantAccessTests : IAsyncLifetime
         var first = await resolver.ResolveAsync(user.Id, organisation.Id);
         Assert.Equal(TenantAccessOutcome.Authorized, first.Outcome);
         Assert.Contains("Clients.Delete", first.EffectivePermissionCodes);
+        Assert.Contains(TenantPermissions.ClientManageAssignments, first.EffectivePermissionCodes);
         Assert.Equal(TenantAccessOutcome.Denied, (await resolver.ResolveAsync(Guid.NewGuid(), organisation.Id)).Outcome);
         Assert.Equal(TenantAccessOutcome.Denied, (await resolver.ResolveAsync(user.Id, Guid.NewGuid())).Outcome);
         switch (revoked)
@@ -53,6 +55,12 @@ public sealed class CurrentTenantAccessTests : IAsyncLifetime
             case "lockout": user.LockoutEnd = now.AddHours(1); break;
             case "confirmation": user.EmailConfirmed = false; break;
             case "permission": database.Entry(membership).Property(x => x.PermissionSetId).CurrentValue = PermissionSet.LimitedViewerId; break;
+            case "editor": database.Entry(membership).Property(x => x.PermissionSetId).CurrentValue = PermissionSet.EditorId; break;
+            case "viewer": database.Entry(membership).Property(x => x.PermissionSetId).CurrentValue = PermissionSet.ViewerId; break;
+            case "non-system":
+                var profile = await database.PermissionSets.SingleAsync(role => role.Id == PermissionSet.OrganisationOwnerId);
+                database.Entry(profile).Property(role => role.IsSystem).CurrentValue = false;
+                break;
         }
         await database.SaveChangesAsync();
         var current = await resolver.ResolveAsync(user.Id, organisation.Id);
@@ -61,11 +69,13 @@ public sealed class CurrentTenantAccessTests : IAsyncLifetime
             Assert.False(await links.ExistsAsync(organisation.Id, membership.Id, default));
             Assert.True(await links.ExistsAsync(organisation.Id, membership.Id, default, requireActive: false));
         }
-        if (revoked == "permission")
+        Assert.DoesNotContain(TenantPermissions.ClientManageAssignments, current.EffectivePermissionCodes);
+        if (revoked is "permission" or "editor" or "viewer")
         {
             Assert.Equal(TenantAccessOutcome.Authorized, current.Outcome);
             Assert.DoesNotContain("Clients.Delete", current.EffectivePermissionCodes);
             Assert.Contains("Clients.ViewAssigned", current.EffectivePermissionCodes);
+            if (revoked == "editor") Assert.Contains("Clients.EditAll", current.EffectivePermissionCodes);
         }
         else Assert.Equal(TenantAccessOutcome.Denied, current.Outcome);
     }
@@ -142,6 +152,7 @@ public sealed class CurrentTenantAccessTests : IAsyncLifetime
     [InlineData("Organisations.Export")]
     [InlineData("TeamConfiguration.ManageStaffProfiles")]
     [InlineData("Clients.Unknown")]
+    [InlineData(TenantPermissions.ClientManageAssignments)]
     [Trait("Issue", "ZEK-17")]
     public async Task Unsupported_active_grant_denies_the_entire_worker_authority_observation(string permission)
     {
