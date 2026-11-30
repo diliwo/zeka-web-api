@@ -3,7 +3,6 @@ using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Text.Json;
 using ClientManagement.API;
 using ClientManagement.API.Controllers;
 using ClientManagement.API.Services;
@@ -80,7 +79,7 @@ public sealed class UtcAssignmentPilotHttpTests
         Assert.Equal(clock.GetUtcNow(), initial[0].End);
         Assert.Empty(await ReadTimelineAsync(database, scenario.ClientId, Guid.NewGuid()));
 
-        var acknowledgement = new CommitAcknowledgementFault();
+        var acknowledgement = new CommitAcknowledgementFault(afterProviderCommit: false);
         await using (var uncertain = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices, acknowledgement))
         {
             using var caller = uncertain.GetTestClient();
@@ -93,6 +92,7 @@ public sealed class UtcAssignmentPilotHttpTests
             Assert.Equal(1, acknowledgement.InsertsBeforeFailedCommit);
             Assert.Equal(1, acknowledgement.Writes.Attempts);
             Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
+            Assert.Null(acknowledgement.CommittedCaseId);
             Assert.Empty(notices.Cases);
             // The first host stays fenced. This is an explicit new request to verify that refusal.
             await ExpectAsync(caller, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
@@ -103,7 +103,8 @@ public sealed class UtcAssignmentPilotHttpTests
 
         // A fresh host and independently authenticated request follow the durable rollback readback.
         owner = await auth.SignInAsync("owner");
-        await using var app = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices);
+        var lostAcknowledgement = new CommitAcknowledgementFault(afterProviderCommit: true);
+        await using var app = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices, lostAcknowledgement);
         using var http = app.GetTestClient();
         await ExpectAsync(http, worker, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.Forbidden);
         await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.Forbidden, Guid.NewGuid());
@@ -127,62 +128,49 @@ public sealed class UtcAssignmentPilotHttpTests
         Assert.Empty(notices.Cases);
 
         probes.Begin(owner);
-        using var first = Request(owner, scenario.ClientId, auth.Membership("successor"));
-        using var second = Request(owner, scenario.ClientId, auth.Membership("successor"));
-        var responses = await Task.WhenAll(http.SendAsync(first), http.SendAsync(second));
-        try
-        {
-            Assert.Equal(new[] { HttpStatusCode.Created, HttpStatusCode.Conflict },
-                responses.Select(response => response.StatusCode).OrderBy(status => (int)status));
-        }
-        finally
-        {
-            foreach (var response in responses) response.Dispose();
-        }
+        using var append = Request(owner, scenario.ClientId, auth.Membership("successor"));
+        using var reply = await http.SendAsync(append);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, reply.StatusCode);
+        Assert.DoesNotContain("Synthetic", await reply.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        var observed = probes.End();
+        Assert.Equal(2, observed.Count());
+        Assert.Single(observed.Where(probe => !probe.Target && probe.Status == HttpStatusCode.OK));
+        Assert.Single(observed.Where(probe => probe.Target && probe.Status == HttpStatusCode.NoContent));
+        Assert.All(observed, probe => Assert.True(probe.OriginalBearer));
+        Assert.Equal(0, lostAcknowledgement.InsertsBeforeFailedCommit);
+        Assert.Equal(1, lostAcknowledgement.Writes.Attempts);
+        Assert.Empty(notices.Cases);
+
+        // Adjudicate through a new restricted connection before any further request.
         var actual = await ReadTimelineAsync(database, scenario.ClientId);
         Assert.Equal(2, actual.Length);
         Assert.Equal(initial[0], actual[0]);
+        Assert.Equal(lostAcknowledgement.CommittedCaseId, actual[1].Id);
         Assert.Equal(scenario.SuccessorWorkerId, actual[1].Worker);
         Assert.Equal(initial[0].End, actual[1].Start);
-        Assert.Equal(DateTime.SpecifyKind(actual[1].Start.UtcDateTime, DateTimeKind.Unspecified), actual[1].LegacyStart);
+        Assert.Equal(AsMirror(actual[1].Start), actual[1].LegacyStart);
         Assert.Equal((short)1, actual[1].StartProvenance);
         Assert.Equal((short)2, actual[1].EndProvenance);
         Assert.Null(actual[1].End);
         Assert.Null(actual[1].LegacyEnd);
-        Assert.Equal(actual[1].Id, Assert.Single(notices.Cases));
+        Assert.False(actual[1].SoftDeleted);
 
-        var observed = probes.End();
-        Assert.Equal(2, observed.Count(probe => !probe.Target && probe.Status == HttpStatusCode.OK));
-        Assert.Equal(2, observed.Count(probe => probe.Target && probe.Status == HttpStatusCode.NoContent));
-        Assert.All(observed, probe => Assert.True(probe.OriginalBearer));
-
-        using var current = await GetAsync(http, successor, MyClients);
-        Assert.Equal(HttpStatusCode.OK, current.StatusCode);
-        using var currentPayload = JsonDocument.Parse(await current.Content.ReadAsStringAsync());
-        Assert.Equal(scenario.ClientId, Assert.Single(currentPayload.RootElement.GetProperty("items").EnumerateArray())
-            .GetProperty("beneficiaryId").GetInt32());
-        using var former = await GetAsync(http, worker, MyClients);
-        Assert.Equal(HttpStatusCode.OK, former.StatusCode);
-        using var formerPayload = JsonDocument.Parse(await former.Content.ReadAsStringAsync());
-        Assert.Empty(formerPayload.RootElement.GetProperty("items").EnumerateArray());
-        using (var actualIdentity = await GetAsync(http, successor, Identity(scenario.ClientId)))
-        {
-            Assert.Equal(HttpStatusCode.OK, actualIdentity.StatusCode);
-            using var payload = JsonDocument.Parse(await actualIdentity.Content.ReadAsStringAsync());
-            Assert.Equal(scenario.ClientId, payload.RootElement.GetProperty("beneficiaryId").GetInt32());
-        }
-        using (var previousIdentity = await GetAsync(http, worker, Identity(scenario.ClientId)))
-            Assert.Equal(HttpStatusCode.NotFound, previousIdentity.StatusCode);
-        using (var absentIdentity = await GetAsync(http, successor, Identity(int.MaxValue)))
-            Assert.Equal(HttpStatusCode.NotFound, absentIdentity.StatusCode);
-        using var legacy = await GetAsync(http, owner, $"/api/clients/{scenario.ClientId}");
-        Assert.Equal(HttpStatusCode.NotFound, legacy.StatusCode);
-        Assert.True(legacy.Headers.CacheControl?.NoStore);
-
-        await auth.StopAsync();
-        await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+        // Use the same live host and genuine sessions. An empty target can never be an append,
+        // and would be Forbidden without the uncertainty fence. Do not retry the lost request.
+        probes.Begin(successor);
+        using var fencedRead = await GetAsync(http, successor, MyClients);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, fencedRead.StatusCode);
+        var readAuthority = Assert.Single(probes.End());
+        Assert.False(readAuthority.Target);
+        Assert.True(readAuthority.OriginalBearer);
+        Assert.Equal(HttpStatusCode.OK, readAuthority.Status);
+        Assert.DoesNotContain("\"items\"", await fencedRead.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        probes.Begin(owner);
+        await ExpectAsync(http, owner, scenario.ClientId, Guid.Empty, HttpStatusCode.ServiceUnavailable);
+        Assert.Empty(probes.End());
+        Assert.Equal(1, lostAcknowledgement.Writes.Attempts);
+        Assert.Empty(notices.Cases);
         Assert.Equal(actual, await ReadTimelineAsync(database, scenario.ClientId));
-        Assert.Single(notices.Cases);
     }
 
     private static async Task<WebApplication> StartClientAsync(UtcAssignmentPilotDatabase database,
@@ -338,13 +326,23 @@ public sealed class UtcAssignmentPilotHttpTests
     private static async Task<PersistedCase[]> ReadTimelineAsync(UtcAssignmentPilotDatabase database, int clientId,
         Guid? tenant = null)
     {
-        await using var connection = new NpgsqlConnection(database.RuntimeConnectionString);
+        var settings = new NpgsqlConnectionStringBuilder(database.RuntimeConnectionString) { Pooling = false };
+        await using var connection = new NpgsqlConnection(settings.ConnectionString);
         await connection.OpenAsync();
         await using var tx = await connection.BeginTransactionAsync();
         await SetTenantAsync(connection, tx, tenant);
+        // Use an independently opened runtime-role transaction rather than tracked state.
+        await using (var identity = new NpgsqlCommand("SELECT current_user::text, session_user::text", connection, tx))
+        await using (var roles = await identity.ExecuteReaderAsync())
+        {
+            Assert.True(await roles.ReadAsync());
+            Assert.Equal("zeka_client_runtime", roles.GetString(0));
+            Assert.Equal("zeka_client_runtime", roles.GetString(1));
+            Assert.False(await roles.ReadAsync());
+        }
         await using var command = new NpgsqlCommand("""
             SELECT "SchoolRegistrationId", "SocialWorkerId", "StartAtUtc", "EndAtUtc",
-                   "StartDate", "EndDate", "StartUtcProvenance", "EndUtcProvenance"
+                   "StartDate", "EndDate", "StartUtcProvenance", "EndUtcProvenance", "Softdelete"
             FROM public."SocialCases" WHERE "OrganisationId" = @organisation AND "ClientId" = @client
             ORDER BY "SchoolRegistrationId";
             """, connection, tx);
@@ -355,7 +353,7 @@ public sealed class UtcAssignmentPilotHttpTests
         while (await reader.ReadAsync())
             cases.Add(new(reader.GetInt32(0), reader.GetInt32(1), reader.GetFieldValue<DateTimeOffset>(2),
                 reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3), reader.GetDateTime(4),
-                reader.IsDBNull(5) ? null : reader.GetDateTime(5), reader.GetInt16(6), reader.GetInt16(7)));
+                reader.IsDBNull(5) ? null : reader.GetDateTime(5), reader.GetInt16(6), reader.GetInt16(7), reader.GetBoolean(8)));
         return cases.ToArray();
     }
 
@@ -390,7 +388,7 @@ public sealed class UtcAssignmentPilotHttpTests
 
     private sealed record Append(Guid WorkerMembershipId);
     private sealed record PersistedCase(int Id, int Worker, DateTimeOffset Start, DateTimeOffset? End,
-        DateTime LegacyStart, DateTime? LegacyEnd, short StartProvenance, short EndProvenance);
+        DateTime LegacyStart, DateTime? LegacyEnd, short StartProvenance, short EndProvenance, bool SoftDeleted);
 
     private sealed class PilotClock : TimeProvider
     {
@@ -411,37 +409,67 @@ public sealed class UtcAssignmentPilotHttpTests
 
     // Failure is raised after EF executed the INSERT and before Npgsql sends COMMIT.
     // The application sees uncertain acknowledgement without manufacturing an acknowledged commit.
-    private sealed class CommitAcknowledgementFault : DbTransactionInterceptor
+    private sealed class CommitAcknowledgementFault(bool afterProviderCommit) : DbTransactionInterceptor
     {
         internal int InsertsBeforeFailedCommit { get; private set; }
+        internal int? CommittedCaseId { get; private set; }
         internal CaseInserts Writes { get; } = new();
 
         public override ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
             TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
         {
-            var inserted = eventData.Context?.ChangeTracker.Entries<SocialCase>()
-                .Count(entry => entry.State == EntityState.Unchanged && entry.Entity.Id > 0) ?? 0;
-            if (inserted > 0)
-            {
-                InsertsBeforeFailedCommit += inserted;
-                throw new InvalidOperationException("Synthetic failure before provider commit acknowledgement.");
-            }
-            return ValueTask.FromResult(result);
+            if (!Writes.BelongsTo(transaction, eventData.TransactionId))
+                return ValueTask.FromResult(result);
+
+            Assert.False(result.IsSuppressed);
+            if (afterProviderCommit)
+                return ValueTask.FromResult(result);
+
+            InsertsBeforeFailedCommit++;
+            throw new InvalidOperationException("Synthetic failure before provider COMMIT.");
+        }
+
+        public override Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (!afterProviderCommit || !Writes.BelongsTo(transaction, eventData.TransactionId))
+                return Task.CompletedTask;
+
+            // EF awaits this callback after PostgreSQL commits, but before CommitAsync returns
+            // to the executor. This simulates acknowledgement loss at that boundary, without a network fault.
+            Assert.Null(CommittedCaseId);
+            var context = eventData.Context ?? throw new InvalidOperationException("The test did not observe the writing context.");
+            CommittedCaseId = Assert.Single(context.ChangeTracker.Entries<SocialCase>()
+                .Where(entry => entry.State == EntityState.Unchanged && entry.Entity.Id > 0)).Entity.Id;
+            throw new InvalidOperationException("Synthetic loss of acknowledgement after provider COMMIT.");
         }
     }
 
     private sealed class CaseInserts : DbCommandInterceptor
     {
-        internal int Attempts { get; private set; }
+        private readonly ConcurrentDictionary<Guid, DbTransaction> transactions = new();
+        private int attempts;
+
+        internal int Attempts => Volatile.Read(ref attempts);
+
+        internal bool BelongsTo(DbTransaction transaction, Guid transactionId) =>
+            transactions.TryGetValue(transactionId, out var recorded) && ReferenceEquals(recorded, transaction);
 
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
-            if (eventData.Context is UtcAssignmentPilotDbContext
+            if (eventData.Context is UtcAssignmentPilotDbContext context
                 && eventData.CommandSource == CommandSource.SaveChanges
                 && command.CommandText.TrimStart().StartsWith("INSERT INTO ", StringComparison.Ordinal)
                 && command.CommandText.Contains("\"SocialCases\"", StringComparison.Ordinal))
-                Attempts++;
+            {
+                var current = context.Database.CurrentTransaction
+                    ?? throw new InvalidOperationException("The test INSERT had no transaction.");
+                var transaction = command.Transaction
+                    ?? throw new InvalidOperationException("The test command had no transaction.");
+                transactions.TryAdd(current.TransactionId, transaction);
+                Interlocked.Increment(ref attempts);
+            }
             return ValueTask.FromResult(result);
         }
     }
