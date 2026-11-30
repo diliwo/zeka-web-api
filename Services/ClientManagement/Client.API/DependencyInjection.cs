@@ -21,7 +21,6 @@ public static class DependencyInjection
     {
         services.AddDatabaseDeveloperPageExceptionFilter();
         services.AddSingleton<ICurrentUserService, CurrentUserService>();
-        //services.AddScoped<IUser, CurrentUser>();
 
         var fluidConfigSection = configuration.GetSection("OrganizationInfos");
         fluidConfigSection["AssessmentTemplateFilePath"] = Path.Combine("Assets", "Templates", "AssessmentReport.liquid");
@@ -35,7 +34,6 @@ public static class DependencyInjection
         services.RegisterFluidProvider(fluidConfigSection);
 
         services.AddHttpContextAccessor();
-        //services.AddExceptionHandler<CustomExceptionHandler>();
 
         // Customise default API behaviour
         services.Configure<ApiBehaviorOptions>(options =>
