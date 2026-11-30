@@ -112,8 +112,9 @@ public abstract class ValidatorContractTests
     {
         using var fixture = new AuthenticationFixture();
         await using var host = await Host(fixture, new HangingSource());
+        var token = fixture.Token();
         var started = Stopwatch.StartNew();
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await host.Send(fixture.Token())).StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await host.Send(token)).StatusCode);
         Assert.InRange(started.Elapsed.TotalSeconds, 1, 4);
     }
 
