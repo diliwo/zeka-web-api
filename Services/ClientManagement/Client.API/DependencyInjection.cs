@@ -21,7 +21,6 @@ public static class DependencyInjection
     {
         services.AddDatabaseDeveloperPageExceptionFilter();
         services.AddSingleton<ICurrentUserService, CurrentUserService>();
-        //services.AddScoped<IUser, CurrentUser>();
 
         var fluidConfigSection = configuration.GetSection("OrganizationInfos");
         fluidConfigSection["AssessmentTemplateFilePath"] = Path.Combine("Assets", "Templates", "AssessmentReport.liquid");
@@ -35,23 +34,12 @@ public static class DependencyInjection
         services.RegisterFluidProvider(fluidConfigSection);
 
         services.AddHttpContextAccessor();
-        //services.AddExceptionHandler<CustomExceptionHandler>();
 
         // Customise default API behaviour
         services.Configure<ApiBehaviorOptions>(options =>
             options.SuppressModelStateInvalidFilter = true);
 
         services.AddClientOpenApi();
-
-
-        //Add Cors
-        services.AddCors(options =>
-        {
-            options.AddPolicy("CorsPolicy", policy =>
-            {
-                policy.AllowAnyHeader().AllowAnyMethod().AllowAnyOrigin();
-            });
-        });
 
 
         services.AddControllers();
@@ -70,5 +58,13 @@ public static class DependencyInjection
             options.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo { Title = "Client.API", Version = "v1" });
             options.OperationFilter<Controllers.SupportNoteOperationFilter>();
         });
+    }
+
+    public static void UseClientRequestPipeline(this WebApplication app)
+    {
+        app.UseAuthentication();
+        app.UseMiddleware<TenantAccessMiddleware>();
+        app.UseAuthorization();
+        app.MapControllers();
     }
 }

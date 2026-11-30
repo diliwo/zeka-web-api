@@ -15,7 +15,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -33,18 +32,14 @@ public sealed class ClientApiContractTests : IAsyncLifetime
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders(); // Test diagnostics must never record request values.
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        builder.Services.AddControllers().AddApplicationPart(typeof(ClientsController).Assembly)
-            .AddNewtonsoftJson();
-        builder.Services.Configure<ApiBehaviorOptions>(options => options.SuppressModelStateInvalidFilter = true);
-        builder.Services.AddClientOpenApi();
+        builder.Services.AddWebServices(builder.Configuration);
+        builder.Services.AddControllers().AddApplicationPart(typeof(ClientsController).Assembly);
         builder.Services.AddAuthentication("test").AddScheme<AuthenticationSchemeOptions, TestAuthentication>("test", _ => { });
         builder.Services.AddAuthorization();
         builder.Services.AddMediatR(configuration => configuration.RegisterServicesFromAssembly(typeof(ClientApiContractTests).Assembly));
         _app = builder.Build();
         _app.UseSwagger();
-        _app.UseAuthentication();
-        _app.UseAuthorization();
-        _app.MapControllers();
+        _app.UseClientRequestPipeline();
         await _app.StartAsync();
         var address = _app.Services.GetRequiredService<IServer>().Features
             .Get<IServerAddressesFeature>()!.Addresses.Single();
@@ -163,6 +158,63 @@ public sealed class ClientApiContractTests : IAsyncLifetime
         Assert.Matches(startPattern, "2026-11-30T08:00:00.123456");
         Assert.DoesNotMatch(startPattern, "2026-11-30T08:00:00Z");
         Assert.False(supports.GetProperty("get").TryGetProperty("requestBody", out _));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("same-origin")]
+    [InlineData("https://gateway.synthetic.test")]
+    [InlineData("https://foreign.synthetic.test")]
+    [InlineData("null")]
+    public async Task Direct_version_read_succeeds_without_a_cross_origin_grant(string? origin)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/version");
+        SetOrigin(request, origin);
+        using var response = await _http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.False(string.IsNullOrWhiteSpace(await response.Content.ReadAsStringAsync()));
+        AssertNoCorsGrant(response);
+    }
+
+    [Theory]
+    [InlineData("https://gateway.synthetic.test")]
+    [InlineData("https://foreign.synthetic.test")]
+    [InlineData("null")]
+    public async Task Direct_client_does_not_advertise_browser_preflight(string origin)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Options, "/api/version");
+        SetOrigin(request, origin);
+        request.Headers.Add("Access-Control-Request-Method", "GET");
+        request.Headers.Add("Access-Control-Request-Headers", "authorization");
+        using var response = await _http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
+        AssertNoCorsGrant(response);
+    }
+
+    [Fact]
+    public async Task Cross_origin_header_does_not_bypass_authentication_on_client_read()
+    {
+        _http.DefaultRequestHeaders.Remove("X-Test-User");
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/clients/1");
+        SetOrigin(request, "https://foreign.synthetic.test");
+        using var response = await _http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        AssertNoCorsGrant(response);
+    }
+
+    private void SetOrigin(HttpRequestMessage request, string? origin)
+    {
+        if (origin is null) return;
+
+        request.Headers.TryAddWithoutValidation("Origin", origin == "same-origin"
+            ? _http.BaseAddress!.GetLeftPart(UriPartial.Authority)
+            : origin);
+    }
+
+    private static void AssertNoCorsGrant(HttpResponseMessage response)
+    {
+        Assert.DoesNotContain(response.Headers, header =>
+            header.Key.StartsWith("Access-Control-Allow-", StringComparison.OrdinalIgnoreCase));
     }
 
     private static void AssertBodyOnly(JsonElement operation)

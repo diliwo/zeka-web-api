@@ -81,18 +81,6 @@ namespace ClientManagement.Infrastructure.Persistence
             return result;
         }
 
-        public async Task<bool> DateAlreadyExists(int ClientId,DateTime date)
-        {
-            var benefSupports = _context.Visible<ClientManagement.Core.Entities.SocialCase>().Where(b => b.ClientId == ClientId);
-
-            if (benefSupports == null)
-            {
-                return false;
-            }
-
-            return benefSupports.Any(s => DateTime.Compare(s.StartDate, date) == 0 && s.Softdelete != true);
-        }
-
         public bool GetNumberOfClientSupports(int id)
         {
             return _context.Visible<ClientManagement.Core.Entities.SocialCase>().Any(b =>b.ClientId == id && b.Softdelete != true);
@@ -138,15 +126,6 @@ namespace ClientManagement.Infrastructure.Persistence
             return query;
         }
 
-        private string ConvertBilanJobsToString(IList<ProfessionalAssessment> jobs)
-        {
-            var result = "";
-            foreach (var job in jobs)
-            {
-                result += job.Profession.Name + "\n";
-            }
-            return result;
-        }
         public SocialCase GetWithDetails(int id)
         {
             return _context.Visible<ClientManagement.Core.Entities.SocialCase>().

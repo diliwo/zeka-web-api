@@ -16,7 +16,6 @@ namespace ClientManagement.Core.Interfaces
         //void Delete(Support support);
         IEnumerable<SocialCase> GetSupportsByClient(int id);
         bool GetNumberOfClientSupports(int id);
-        public Task<bool> DateAlreadyExists(int ClientId, DateTime date);
         public bool isSupportForClient(int ClientId, int? supportId);
         IQueryable<MySupportDto> GetConsultantSupportsByMembership(Guid membershipId, string filter="", bool isActive = true);
         SocialCase GetWithDetails(int id);

@@ -2,7 +2,7 @@
   "schema": "zeka-owner-sql-referenced-source-boundary/v1",
   "reviewPolicy": "Every referenced compiled source/project file-set or byte change requires explicit source review and manifest acceptance; no automatic enrollment.",
   "baseRevision": "4806b71bfcfb168d53592692a935374981106af8",
-  "sourceGraphSha256": "c70f4e281b9b1bbdc74b73d69126c8c4b65f7ffdf779bcff75ab54164b71c14f",
+  "sourceGraphSha256": "1b2159fba4a4d6973e4539c928b7e927284a9d1022ec530fc2829bb386bc1688",
   "runtimeOnlySources": {
     "Services/AdminAreaManagement/AdminAreaManagement.Infrastructure/Closures/AdminAreaClosureGate.cs": {
       "sha256": "31feff4756e455cd900c14201868fd55d18850849f71a9dc872a6039acc85c9d",

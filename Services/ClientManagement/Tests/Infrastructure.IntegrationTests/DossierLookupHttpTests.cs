@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using ClientManagement.API;
 using ClientManagement.API.Controllers;
 using ClientManagement.API.Services;
 using ClientManagement.Application;
@@ -70,6 +71,7 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
         var foreignId = await Seed(Guid.NewGuid(), Guid.NewGuid());
         await using var app = await Host(access);
         using var client = Client(app, access.Organisation);
+        client.DefaultRequestHeaders.Add("Origin", "https://foreign.synthetic.test");
         Assert.Equal(await NotFound(client, int.MaxValue), await NotFound(client, foreignId));
     }
 
@@ -137,6 +139,8 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
     {
         using var response = await client.GetAsync($"/api/clients/{id}");
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.DoesNotContain(response.Headers, header =>
+            header.Key.StartsWith("Access-Control-Allow-", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var root = json.RootElement;
@@ -167,8 +171,6 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
         if (clock is not null)
             builder.Services.AddSingleton(clock);
         builder.Services.AddTenantContext();
-        builder.Services.AddHttpContextAccessor();
-        builder.Services.AddSingleton<ClientManagement.Core.Interfaces.ICurrentUserService, CurrentUserService>();
         builder.Services.AddScoped<IOperationIdentity, TenantRequestIdentity>();
         builder.Services.AddApplication();
         builder.Services.AddInfrastructure(builder.Configuration);
@@ -178,15 +180,10 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
         builder.Services.AddAuthentication(TestAuthentication.SchemeName)
             .AddScheme<AuthenticationSchemeOptions, TestAuthentication>(TestAuthentication.SchemeName, _ => { });
         builder.Services.AddAuthorization();
-        builder.Services.AddControllers().AddApplicationPart(typeof(ClientsController).Assembly).AddNewtonsoftJson();
-        // Match production AddWebServices: actions return non-disclosing binding errors.
-        builder.Services.Configure<Microsoft.AspNetCore.Mvc.ApiBehaviorOptions>(options =>
-            options.SuppressModelStateInvalidFilter = true);
+        builder.Services.AddWebServices(builder.Configuration);
+        builder.Services.AddControllers().AddApplicationPart(typeof(ClientsController).Assembly);
         var app = builder.Build();
-        app.UseAuthentication();
-        app.UseMiddleware<TenantAccessMiddleware>();
-        app.UseAuthorization();
-        app.MapControllers();
+        app.UseClientRequestPipeline();
         await app.StartAsync();
         return app;
     }
