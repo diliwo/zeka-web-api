@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using ClientManagement.API;
 using ClientManagement.API.Controllers;
 using ClientManagement.Application.Clients.Commands.UpdateNativeLanguage;
 using ClientManagement.Application.Clients.Queries.GetClients;
@@ -35,8 +36,7 @@ public sealed class ClientApiContractTests : IAsyncLifetime
         builder.Services.AddControllers().AddApplicationPart(typeof(ClientsController).Assembly)
             .AddNewtonsoftJson();
         builder.Services.Configure<ApiBehaviorOptions>(options => options.SuppressModelStateInvalidFilter = true);
-        builder.Services.AddEndpointsApiExplorer();
-        builder.Services.AddSwaggerGen();
+        builder.Services.AddClientOpenApi();
         builder.Services.AddAuthentication("test").AddScheme<AuthenticationSchemeOptions, TestAuthentication>("test", _ => { });
         builder.Services.AddAuthorization();
         builder.Services.AddMediatR(configuration => configuration.RegisterServicesFromAssembly(typeof(ClientApiContractTests).Assembly));
@@ -137,6 +137,32 @@ public sealed class ClientApiContractTests : IAsyncLifetime
             Assert.False(path.Name.Contains("searchtext", StringComparison.OrdinalIgnoreCase));
             Assert.False(path.Name.Contains("updatelanguage", StringComparison.OrdinalIgnoreCase));
         });
+    }
+
+    [Fact]
+    public async Task Support_note_OpenAPI_describes_exact_echoes_and_nullable_end()
+    {
+        using var response = await _http.GetAsync("/swagger/v1/swagger.json");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var supports = document.RootElement.GetProperty("paths").GetProperty("/api/Supports");
+        var operation = supports.GetProperty("post");
+        AssertBodyOnly(operation);
+
+        var schema = operation.GetProperty("requestBody").GetProperty("content")
+            .GetProperty("application/json").GetProperty("schema");
+        string[] fields = ["supportId", "clientId", "socialWorkerId", "startDate", "endDate", "note"];
+        Assert.Equal(fields.Order(), schema.GetProperty("required").EnumerateArray().Select(field => field.GetString()).Order());
+        var properties = schema.GetProperty("properties");
+        Assert.Equal(fields.Order(), properties.EnumerateObject().Select(property => property.Name).Order());
+        Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+        Assert.True(properties.GetProperty("endDate").GetProperty("nullable").GetBoolean());
+        Assert.True(properties.GetProperty("note").GetProperty("nullable").GetBoolean());
+        Assert.Equal(255, properties.GetProperty("note").GetProperty("maxLength").GetInt32());
+        var startPattern = properties.GetProperty("startDate").GetProperty("pattern").GetString()!;
+        Assert.Matches(startPattern, "2026-11-30T08:00:00.123456");
+        Assert.DoesNotMatch(startPattern, "2026-11-30T08:00:00Z");
+        Assert.False(supports.GetProperty("get").TryGetProperty("requestBody", out _));
     }
 
     private static void AssertBodyOnly(JsonElement operation)
