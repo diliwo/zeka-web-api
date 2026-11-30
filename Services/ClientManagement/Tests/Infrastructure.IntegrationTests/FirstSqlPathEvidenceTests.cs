@@ -85,6 +85,7 @@ public sealed class ClientFirstSqlPathEvidenceTests(PostgreSqlClientRuntimeDatab
         var ownOrganisation = Guid.NewGuid();
         var otherOrganisation = Guid.NewGuid();
         var membership = Guid.NewGuid();
+        var storedStart = DateTime.SpecifyKind(DateTime.Today.AddDays(-4), DateTimeKind.Unspecified);
         int ownSupportId; int ownClientId; int ownWorkerId;
         int unassignedSupportId; int unassignedClientId; int unassignedWorkerId;
         int hiddenSupportId; int hiddenClientId; int hiddenWorkerId;
@@ -100,10 +101,10 @@ public sealed class ClientFirstSqlPathEvidenceTests(PostgreSqlClientRuntimeDatab
             await seed.Database.UseTransactionAsync(transaction);
             var own = new SocialCase(ClientManagement.Tests.Common.SyntheticClient.Create(
                 ClientManagement.Tests.Common.SyntheticClient.Niss(sequence: 85)),
-                DateTime.Today.AddDays(-4), NewWorker(membership), "own-original");
+                storedStart, NewWorker(membership), "own-original");
             var unassigned = new SocialCase(ClientManagement.Tests.Common.SyntheticClient.Create(
                 ClientManagement.Tests.Common.SyntheticClient.Niss(sequence: 86)),
-                DateTime.Today.AddDays(-4), NewWorker(Guid.NewGuid()), "unassigned-original");
+                storedStart, NewWorker(Guid.NewGuid()), "unassigned-original");
             unassigned.Client.ReferenceNumber = "unassigned-reference";
             seed.AddRange(own, unassigned);
             await seed.SaveChangesAsync();
@@ -122,7 +123,7 @@ public sealed class ClientFirstSqlPathEvidenceTests(PostgreSqlClientRuntimeDatab
             await seed.Database.UseTransactionAsync(transaction);
             var hidden = new SocialCase(ClientManagement.Tests.Common.SyntheticClient.Create(
                 ClientManagement.Tests.Common.SyntheticClient.Niss(sequence: 87)),
-                DateTime.Today.AddDays(-4), NewWorker(Guid.NewGuid()), "hidden-original");
+                storedStart, NewWorker(Guid.NewGuid()), "hidden-original");
             seed.Add(hidden);
             await seed.SaveChangesAsync();
             await transaction.CommitAsync();
@@ -136,7 +137,7 @@ public sealed class ClientFirstSqlPathEvidenceTests(PostgreSqlClientRuntimeDatab
         UpsertSupportCommand Command(int id, int clientId, int workerId, string note) => new()
         {
             SupportId = id, ClientId = clientId, SocialWorkerId = workerId,
-            StartDate = DateTime.Today.AddDays(-2), Note = note
+            StartDate = storedStart, EndDate = null, Note = note
         };
 
         var allowed = await client.PostAsJsonAsync("/api/Supports",
@@ -152,7 +153,7 @@ public sealed class ClientFirstSqlPathEvidenceTests(PostgreSqlClientRuntimeDatab
 
         var forgedIdentity = await client.PostAsJsonAsync("/api/Supports",
             Command(ownSupportId, hiddenClientId, ownWorkerId, "cross-tenant-reparent"));
-        Assert.Equal(HttpStatusCode.BadRequest, forgedIdentity.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, forgedIdentity.StatusCode);
 
         var unassignedResponse = await client.PostAsJsonAsync("/api/Supports",
             Command(unassignedSupportId, unassignedClientId, unassignedWorkerId, "unassigned-update"));
@@ -179,7 +180,12 @@ public sealed class ClientFirstSqlPathEvidenceTests(PostgreSqlClientRuntimeDatab
         }
 
         await using var verifyOwn = new ApplicationDbContext(seedOptions, TenantEnforcementTests.Scope(ownOrganisation));
-        Assert.Equal("own-updated", (await verifyOwn.SocialCases.SingleAsync(x => x.Id == ownSupportId)).Note);
+        var saved = await verifyOwn.SocialCases.SingleAsync(x => x.Id == ownSupportId);
+        Assert.Equal("own-updated", saved.Note);
+        Assert.Equal(ownClientId, saved.ClientId);
+        Assert.Equal(ownWorkerId, saved.SocialWorkerId);
+        Assert.Equal(storedStart, saved.StartDate);
+        Assert.Null(saved.EndDate);
         Assert.Equal(all ? "unassigned-update" : "unassigned-original",
             (await verifyOwn.SocialCases.SingleAsync(x => x.Id == unassignedSupportId)).Note);
         Assert.Equal(2, await verifyOwn.SocialCases.CountAsync());

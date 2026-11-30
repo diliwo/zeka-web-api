@@ -32,35 +32,44 @@ namespace ClientManagement.API.Controllers
 
         [HttpPost]
         [ApiExceptionFilter]
-        [ProducesResponseType(StatusCodes.Status204NoContent)]
-        [ProducesDefaultResponseType]
+        [RequestSizeLimit(8192)]
+        [ProducesResponseType<int>(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status409Conflict)]
         [ClientManagement.API.Services.TenantRequestPolicy(typeof(UpsertSupportCommand))]
-        public async Task<IActionResult> Upsert(UpsertSupportCommand command)
+        public async Task<IActionResult> Upsert(CancellationToken cancellationToken)
         {
-            var id = await Mediator.Send(command);
+            if (!Request.HasJsonContentType())
+                return StatusCode(StatusCodes.Status415UnsupportedMediaType);
 
-            return Ok(id);
+            var command = await SupportNoteRequest.ReadAsync(Request.Body, cancellationToken);
+            if (command is null)
+                return BadRequest(new ProblemDetails
+                {
+                    Status = StatusCodes.Status400BadRequest,
+                    Title = "The support note request is invalid."
+                });
+
+            return Ok(await Mediator.Send(command, cancellationToken));
         }
 
         [HttpPut("close")]
-        [ProducesResponseType(StatusCodes.Status204NoContent)]
-        [ProducesDefaultResponseType]
+        [ApiExceptionFilter]
+        [ProducesResponseType(StatusCodes.Status409Conflict)]
         [ClientManagement.API.Services.TenantRequestPolicy(typeof(CloseSupportCommand))]
-        public async Task<IActionResult> Close(CloseSupportCommand command)
+        public async Task<IActionResult> Close(CancellationToken cancellationToken)
         {
-            var id = await Mediator.Send(command);
-
-            return Ok(id);
+            await Mediator.Send(new CloseSupportCommand(), cancellationToken);
+            return NoContent();
         }
 
         [HttpDelete("{id}")]
-        [ProducesResponseType(StatusCodes.Status204NoContent)]
-        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        [ApiExceptionFilter]
+        [ProducesResponseType(StatusCodes.Status409Conflict)]
         [ClientManagement.API.Services.TenantRequestPolicy(typeof(DeleteSupportCommand))]
-        public async Task<IActionResult> Delete(int id)
+        public async Task<IActionResult> Delete(int id, CancellationToken cancellationToken)
         {
-            await Mediator.Send(new DeleteSupportCommand { Id = id });
-
+            await Mediator.Send(new DeleteSupportCommand { Id = id }, cancellationToken);
             return NoContent();
         }
 
