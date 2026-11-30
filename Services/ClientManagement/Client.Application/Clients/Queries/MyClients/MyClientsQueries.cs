@@ -13,6 +13,11 @@ public interface IMyClientsAssignmentReads
     Task<BeneficiaryIdentityDto?> IdentityAsync(int beneficiaryId, CancellationToken cancellationToken);
 }
 
+public interface IUtcAssignmentPilotReadScope
+{
+    Task PrepareAsync(CancellationToken cancellationToken);
+}
+
 public interface IMyClientsReadSnapshot
 {
     Task<T> ExecuteReadSnapshotAsync<T>(Func<CancellationToken, Task<T>> read, CancellationToken cancellationToken);

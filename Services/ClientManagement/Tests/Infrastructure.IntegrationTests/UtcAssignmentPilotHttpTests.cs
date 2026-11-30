@@ -1,0 +1,489 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using ClientManagement.API;
+using ClientManagement.API.Controllers;
+using ClientManagement.API.Services;
+using ClientManagement.Application;
+using ClientManagement.Application.Common.Authorization;
+using ClientManagement.Application.Common.Exceptions;
+using ClientManagement.Core.Entities;
+using ClientManagement.Infrastructure;
+using ClientManagement.Infrastructure.Authorization;
+using ClientManagement.Infrastructure.Persistence;
+using ClientManagement.Tests.Common;
+using MediatR;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using NpgsqlTypes;
+using Xunit;
+using Zeka.Authentication;
+using Zeka.Extensions.MultiTenancy.AspNetCore;
+
+namespace Infrastructure.IntegrationTests;
+
+public sealed class UtcAssignmentPilotHttpTests
+{
+    private const string MyClients = "/api/v1/beneficiaries/my-clients/pages/1";
+    private static Guid Organisation => UtcAssignmentPilotDatabase.Organisation;
+
+    [Fact]
+    public async Task Disposable_Auth_HTTPS_requires_its_exact_CA_on_the_loopback_listener()
+    {
+        var (root, leaf) = UtcAssignmentPilotAuth.CreateCertificates();
+        using var rootLifetime = root;
+        using var leafLifetime = leaf;
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0,
+            listen => listen.UseHttps(leaf)));
+        await using var app = builder.Build();
+        app.MapGet("/ready", () => Results.Ok());
+        await app.StartAsync();
+
+        var endpoint = new Uri(new Uri(app.Urls.Single()), "/ready");
+        using var trusted = new HttpClient(UtcAssignmentPilotAuth.CreateHandler(root)) { Timeout = TimeSpan.FromSeconds(5) };
+        using var ready = await trusted.GetAsync(endpoint);
+        Assert.Equal(HttpStatusCode.OK, ready.StatusCode);
+        using var untrusted = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
+        await Assert.ThrowsAsync<HttpRequestException>(() => untrusted.GetAsync(endpoint));
+    }
+
+    [Fact]
+    public async Task Real_Auth_authorizes_one_adjacent_UTC_append_and_the_restricted_provider_guards_it()
+    {
+        await using var database = new UtcAssignmentPilotDatabase();
+        await database.InitializeAsync();
+        await using var auth = await UtcAssignmentPilotAuth.StartAsync(database);
+        var owner = await auth.SignInAsync("owner");
+        var worker = await auth.SignInAsync("worker");
+        var successor = await auth.SignInAsync("successor");
+        await auth.RevokeAsync("revoked");
+
+        var clock = new PilotClock();
+        var scenario = await SeedAsync(database, auth, clock);
+        var probes = new AuthorityProbes();
+        var notices = new Notices();
+        var initial = await ReadTimelineAsync(database, scenario.ClientId);
+        Assert.Single(initial);
+        Assert.Equal(clock.GetUtcNow(), initial[0].End);
+        Assert.Empty(await ReadTimelineAsync(database, scenario.ClientId, Guid.NewGuid()));
+
+        var acknowledgement = new CommitAcknowledgementFault();
+        await using (var uncertain = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices, acknowledgement))
+        {
+            using var caller = uncertain.GetTestClient();
+            clock.BeforeHandover = true;
+            using (var before = await GetAsync(caller, worker, Identity(scenario.ClientId)))
+                Assert.Equal(HttpStatusCode.OK, before.StatusCode);
+            clock.BeforeHandover = false;
+            probes.Begin(owner);
+            await ExpectAsync(caller, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+            Assert.Equal(1, acknowledgement.InsertsBeforeFailedCommit);
+            Assert.Equal(1, acknowledgement.Writes.Attempts);
+            Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
+            Assert.Empty(notices.Cases);
+            // The first host stays fenced. This is an explicit new request to verify that refusal.
+            await ExpectAsync(caller, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+            Assert.Equal(1, acknowledgement.InsertsBeforeFailedCommit);
+            Assert.Equal(1, acknowledgement.Writes.Attempts);
+            Assert.Equal(1, probes.End().Count(probe => probe.Target));
+        }
+
+        // A fresh host and independently authenticated request follow the durable rollback readback.
+        owner = await auth.SignInAsync("owner");
+        await using var app = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices);
+        using var http = app.GetTestClient();
+        await ExpectAsync(http, worker, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.Forbidden);
+        await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.Forbidden, Guid.NewGuid());
+        await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("revoked"), HttpStatusCode.Forbidden);
+        Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
+        Assert.Empty(notices.Cases);
+
+        auth.SetObservationAge(15);
+        await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+        auth.SetObservationAge(0);
+        probes.AfterNextTarget = () => AdvanceWorkerProjectionAsync(database, scenario.SuccessorWorkerId);
+        await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+        Assert.Null(probes.AfterNextTarget);
+        Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
+        Assert.Empty(notices.Cases);
+
+        clock.BeforeHandover = true;
+        await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.Conflict);
+        clock.BeforeHandover = false;
+        Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
+        Assert.Empty(notices.Cases);
+
+        probes.Begin(owner);
+        using var first = Request(owner, scenario.ClientId, auth.Membership("successor"));
+        using var second = Request(owner, scenario.ClientId, auth.Membership("successor"));
+        var responses = await Task.WhenAll(http.SendAsync(first), http.SendAsync(second));
+        try
+        {
+            Assert.Equal(new[] { HttpStatusCode.Created, HttpStatusCode.Conflict },
+                responses.Select(response => response.StatusCode).OrderBy(status => (int)status));
+        }
+        finally
+        {
+            foreach (var response in responses) response.Dispose();
+        }
+        var actual = await ReadTimelineAsync(database, scenario.ClientId);
+        Assert.Equal(2, actual.Length);
+        Assert.Equal(initial[0], actual[0]);
+        Assert.Equal(scenario.SuccessorWorkerId, actual[1].Worker);
+        Assert.Equal(initial[0].End, actual[1].Start);
+        Assert.Equal(DateTime.SpecifyKind(actual[1].Start.UtcDateTime, DateTimeKind.Unspecified), actual[1].LegacyStart);
+        Assert.Equal((short)1, actual[1].StartProvenance);
+        Assert.Equal((short)2, actual[1].EndProvenance);
+        Assert.Null(actual[1].End);
+        Assert.Null(actual[1].LegacyEnd);
+        Assert.Equal(actual[1].Id, Assert.Single(notices.Cases));
+
+        var observed = probes.End();
+        Assert.Equal(2, observed.Count(probe => !probe.Target && probe.Status == HttpStatusCode.OK));
+        Assert.Equal(2, observed.Count(probe => probe.Target && probe.Status == HttpStatusCode.NoContent));
+        Assert.All(observed, probe => Assert.True(probe.OriginalBearer));
+
+        using var current = await GetAsync(http, successor, MyClients);
+        Assert.Equal(HttpStatusCode.OK, current.StatusCode);
+        using var currentPayload = JsonDocument.Parse(await current.Content.ReadAsStringAsync());
+        Assert.Equal(scenario.ClientId, Assert.Single(currentPayload.RootElement.GetProperty("items").EnumerateArray())
+            .GetProperty("beneficiaryId").GetInt32());
+        using var former = await GetAsync(http, worker, MyClients);
+        Assert.Equal(HttpStatusCode.OK, former.StatusCode);
+        using var formerPayload = JsonDocument.Parse(await former.Content.ReadAsStringAsync());
+        Assert.Empty(formerPayload.RootElement.GetProperty("items").EnumerateArray());
+        using (var actualIdentity = await GetAsync(http, successor, Identity(scenario.ClientId)))
+        {
+            Assert.Equal(HttpStatusCode.OK, actualIdentity.StatusCode);
+            using var payload = JsonDocument.Parse(await actualIdentity.Content.ReadAsStringAsync());
+            Assert.Equal(scenario.ClientId, payload.RootElement.GetProperty("beneficiaryId").GetInt32());
+        }
+        using (var previousIdentity = await GetAsync(http, worker, Identity(scenario.ClientId)))
+            Assert.Equal(HttpStatusCode.NotFound, previousIdentity.StatusCode);
+        using (var absentIdentity = await GetAsync(http, successor, Identity(int.MaxValue)))
+            Assert.Equal(HttpStatusCode.NotFound, absentIdentity.StatusCode);
+        using var legacy = await GetAsync(http, owner, $"/api/clients/{scenario.ClientId}");
+        Assert.Equal(HttpStatusCode.NotFound, legacy.StatusCode);
+        Assert.True(legacy.Headers.CacheControl?.NoStore);
+
+        await auth.StopAsync();
+        await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+        Assert.Equal(actual, await ReadTimelineAsync(database, scenario.ClientId));
+        Assert.Single(notices.Cases);
+    }
+
+    private static async Task<WebApplication> StartClientAsync(UtcAssignmentPilotDatabase database,
+        UtcAssignmentPilotAuth auth, int clientId, TimeProvider clock, AuthorityProbes probes, Notices notices,
+        CommitAcknowledgementFault? acknowledgement = null)
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            EnvironmentName = "Testing",
+            ContentRootPath = AppContext.BaseDirectory
+        });
+        builder.WebHost.UseTestServer();
+        builder.Logging.ClearProviders();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:ClientApiConnection"] = database.RuntimeConnectionString,
+            ["FileServerPath"] = Path.GetTempPath(),
+            ["TenantAuthorization:AuthManagementUrl"] = auth.Endpoint.AbsoluteUri,
+            ["Authentication:Issuer"] = auth.Issuer,
+            ["Authentication:Audience"] = auth.Audience,
+            ["Authentication:JwksUri"] = new Uri(auth.Endpoint, "/.well-known/jwks.json").AbsoluteUri,
+            ["Authentication:ClockSkew"] = "00:00:00",
+            ["Authentication:JwksRefreshInterval"] = "00:00:10",
+            ["Authentication:JwksMaximumStaleness"] = "00:05:00"
+        });
+        builder.Services.AddTenantAuthentication(builder.Configuration);
+        builder.Services.AddSingleton<IJwksDocumentSource>(auth);
+        builder.Services.AddSingleton(clock);
+        builder.Services.AddTenantContext();
+        builder.Services.AddScoped<TenantRequestIdentity>();
+        builder.Services.AddScoped<IOperationIdentity>(sp => sp.GetRequiredService<TenantRequestIdentity>());
+        builder.Services.AddScoped<ITenantAccessCredential>(sp => sp.GetRequiredService<TenantRequestIdentity>());
+        builder.Services.AddApplication();
+        builder.Services.AddInfrastructure(builder.Configuration);
+        builder.Services.AddHttpClient(nameof(ICurrentTenantAccess))
+            .ConfigurePrimaryHttpMessageHandler(() => auth.CreateHandler())
+            .AddHttpMessageHandler(() => new ObserveAuthority(probes));
+        builder.Services.AddWebServices(builder.Configuration);
+        builder.Services.AddControllers().AddApplicationPart(typeof(ClientsController).Assembly);
+        builder.Services.AddSingleton(database.BindClient(clientId));
+        builder.Services.AddScoped<UtcAssignmentPilotDbContext>();
+        builder.Services.AddScoped<ApplicationDbContext>(sp => sp.GetRequiredService<UtcAssignmentPilotDbContext>());
+        builder.Services.AddScoped<UtcAssignmentPilotStore>();
+        builder.Services.AddScoped<UtcAssignmentPilotWriter>();
+        builder.Services.AddSingleton<INotificationHandler<UtcAssignmentPilotCommitted>>(notices);
+        builder.Services.AddUtcAssignmentPilotReaders();
+        if (acknowledgement is not null)
+        {
+            builder.Services.AddSingleton<IInterceptor>(acknowledgement);
+            builder.Services.AddSingleton<IInterceptor>(acknowledgement.Writes);
+        }
+        var app = builder.Build();
+        app.MapPost("/_utc-assignment-pilot/{clientId:int}", async (int clientId, Append request,
+            UtcAssignmentPilotWriter writer, CancellationToken token) =>
+        {
+            try
+            {
+                var id = await writer.AppendAsync(clientId, request.WorkerMembershipId, token);
+                return Results.Created("", new { id });
+            }
+            catch (SocialCaseTimelineMutationException) { return Results.Conflict(); }
+            catch (TenantCommitIndeterminateException) { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
+        }).WithMetadata(new UtcAssignmentPilotWriterEndpoint()).RequireAuthorization();
+        app.UseRouting();
+        app.UseUtcAssignmentPilotRequestFence();
+        app.UseClientRequestPipeline();
+        await app.StartAsync();
+        return app;
+    }
+
+    private static async Task<(int ClientId, int SuccessorWorkerId)> SeedAsync(UtcAssignmentPilotDatabase database,
+        UtcAssignmentPilotAuth auth, PilotClock clock)
+    {
+        await using var connection = new NpgsqlConnection(database.RuntimeConnectionString);
+        await connection.OpenAsync();
+        await using var tx = await connection.BeginTransactionAsync();
+        await SetTenantAsync(connection, tx);
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options;
+        await using var context = new ApplicationDbContext(options, TenantEnforcementTests.Scope(Organisation));
+        await context.Database.UseTransactionAsync(tx);
+        var predecessor = NewWorker("worker");
+        var successor = NewWorker("successor");
+        var revoked = NewWorker("revoked");
+        var client = SyntheticClient.Create(SyntheticClient.Niss());
+        var instant = await PostgreSqlNowAsync(connection, tx);
+        var end = new DateTimeOffset(instant.Ticks - instant.Ticks % TimeSpan.TicksPerMicrosecond, TimeSpan.Zero);
+        clock.Handover = end;
+        var start = end.AddHours(-2);
+        var prior = new SocialCase(client, AsMirror(start), predecessor) { EndDate = AsMirror(end) };
+        context.AddRange(prior, successor, revoked);
+        await context.SaveChangesAsync();
+
+        await using var command = new NpgsqlCommand("""
+            UPDATE public."SocialCases"
+            SET "StartAtUtc" = @start, "EndAtUtc" = @end,
+                "StartUtcProvenance" = 1, "EndUtcProvenance" = 1
+            WHERE "OrganisationId" = @organisation AND "SchoolRegistrationId" = @case AND "ClientId" = @client;
+            """, connection, tx);
+        command.Parameters.AddWithValue("start", NpgsqlDbType.TimestampTz, start);
+        command.Parameters.AddWithValue("end", NpgsqlDbType.TimestampTz, end);
+        command.Parameters.AddWithValue("organisation", Organisation);
+        command.Parameters.AddWithValue("case", prior.Id);
+        command.Parameters.AddWithValue("client", client.Id);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        await tx.CommitAsync();
+        return (client.Id, successor.Id);
+
+        SocialWorker NewWorker(string label)
+        {
+            var member = new SocialWorker();
+            member.ApplyProjection(auth.Membership(label), 1, Guid.NewGuid(), true, "Fictional", label,
+                Guid.NewGuid().ToString("N"), "UTC Pilot", "UTC");
+            return member;
+        }
+    }
+
+    private static async Task AdvanceWorkerProjectionAsync(UtcAssignmentPilotDatabase database, int workerId)
+    {
+        await using var connection = new NpgsqlConnection(database.RuntimeConnectionString);
+        await connection.OpenAsync();
+        await using var tx = await connection.BeginTransactionAsync();
+        await SetTenantAsync(connection, tx);
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options;
+        await using var context = new ApplicationDbContext(options, TenantEnforcementTests.Scope(Organisation));
+        await context.Database.UseTransactionAsync(tx);
+        var worker = await context.SocialWorkers.SingleAsync(row => row.Id == workerId);
+        var version = worker.ProjectionVersion + 1;
+        worker.ApplyProjection(worker.OrganisationMembershipId, version, Guid.NewGuid(), true,
+            worker.FirstName, worker.LastName, worker.UserName, worker.TeamName, worker.TeamAcronym);
+        Assert.Equal(1, await context.SaveChangesAsync());
+        await tx.CommitAsync();
+    }
+
+    private static string Identity(int clientId) => $"/api/v1/beneficiaries/{clientId}/identity";
+
+    private static DateTime AsMirror(DateTimeOffset utc) => DateTime.SpecifyKind(utc.UtcDateTime, DateTimeKind.Unspecified);
+
+    private static async Task<DateTimeOffset> PostgreSqlNowAsync(NpgsqlConnection connection, NpgsqlTransaction tx)
+    {
+        await using var command = new NpgsqlCommand("SELECT clock_timestamp()", connection, tx);
+        var utc = Assert.IsType<DateTime>(await command.ExecuteScalarAsync());
+        Assert.Equal(DateTimeKind.Utc, utc.Kind);
+        return new DateTimeOffset(utc);
+    }
+
+    private static async Task SetTenantAsync(NpgsqlConnection connection, NpgsqlTransaction tx, Guid? tenant = null)
+    {
+        await using var set = new NpgsqlCommand("SELECT set_config('zeka.organisation_id', @organisation, true)", connection, tx);
+        set.Parameters.AddWithValue("organisation", (tenant ?? Organisation).ToString("D"));
+        await set.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<PersistedCase[]> ReadTimelineAsync(UtcAssignmentPilotDatabase database, int clientId,
+        Guid? tenant = null)
+    {
+        await using var connection = new NpgsqlConnection(database.RuntimeConnectionString);
+        await connection.OpenAsync();
+        await using var tx = await connection.BeginTransactionAsync();
+        await SetTenantAsync(connection, tx, tenant);
+        await using var command = new NpgsqlCommand("""
+            SELECT "SchoolRegistrationId", "SocialWorkerId", "StartAtUtc", "EndAtUtc",
+                   "StartDate", "EndDate", "StartUtcProvenance", "EndUtcProvenance"
+            FROM public."SocialCases" WHERE "OrganisationId" = @organisation AND "ClientId" = @client
+            ORDER BY "SchoolRegistrationId";
+            """, connection, tx);
+        command.Parameters.AddWithValue("organisation", Organisation);
+        command.Parameters.AddWithValue("client", clientId);
+        await using var reader = await command.ExecuteReaderAsync();
+        var cases = new List<PersistedCase>();
+        while (await reader.ReadAsync())
+            cases.Add(new(reader.GetInt32(0), reader.GetInt32(1), reader.GetFieldValue<DateTimeOffset>(2),
+                reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3), reader.GetDateTime(4),
+                reader.IsDBNull(5) ? null : reader.GetDateTime(5), reader.GetInt16(6), reader.GetInt16(7)));
+        return cases.ToArray();
+    }
+
+    private static async Task ExpectAsync(HttpClient client, string bearer, int clientId, Guid membership,
+        HttpStatusCode expected, Guid? organisation = null)
+    {
+        using var request = Request(bearer, clientId, membership, organisation);
+        using var response = await client.SendAsync(request);
+        Assert.Equal(expected, response.StatusCode);
+    }
+
+    private static HttpRequestMessage Request(string bearer, int clientId, Guid membership, Guid? organisation = null)
+    {
+        var request = WithAuthority(HttpMethod.Post, $"/_utc-assignment-pilot/{clientId}", bearer, organisation);
+        request.Content = JsonContent.Create(new Append(membership));
+        return request;
+    }
+
+    private static async Task<HttpResponseMessage> GetAsync(HttpClient client, string bearer, string path)
+    {
+        using var request = WithAuthority(HttpMethod.Get, path, bearer);
+        return await client.SendAsync(request);
+    }
+
+    private static HttpRequestMessage WithAuthority(HttpMethod method, string path, string bearer, Guid? organisation = null)
+    {
+        var request = new HttpRequestMessage(method, path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+        request.Headers.Add("X-Organisation-Id", (organisation ?? Organisation).ToString("D"));
+        return request;
+    }
+
+    private sealed record Append(Guid WorkerMembershipId);
+    private sealed record PersistedCase(int Id, int Worker, DateTimeOffset Start, DateTimeOffset? End,
+        DateTime LegacyStart, DateTime? LegacyEnd, short StartProvenance, short EndProvenance);
+
+    private sealed class PilotClock : TimeProvider
+    {
+        internal DateTimeOffset Handover { get; set; }
+        internal bool BeforeHandover { get; set; }
+        public override DateTimeOffset GetUtcNow() => BeforeHandover ? Handover.AddTicks(-TimeSpan.TicksPerMicrosecond) : Handover;
+    }
+
+    private sealed class Notices : INotificationHandler<UtcAssignmentPilotCommitted>
+    {
+        internal ConcurrentQueue<int> Cases { get; } = new();
+        public Task Handle(UtcAssignmentPilotCommitted notification, CancellationToken cancellationToken)
+        {
+            Cases.Enqueue(notification.CaseId);
+            return Task.CompletedTask;
+        }
+    }
+
+    // Failure is raised after EF executed the INSERT and before Npgsql sends COMMIT.
+    // The application sees uncertain acknowledgement without manufacturing an acknowledged commit.
+    private sealed class CommitAcknowledgementFault : DbTransactionInterceptor
+    {
+        internal int InsertsBeforeFailedCommit { get; private set; }
+        internal CaseInserts Writes { get; } = new();
+
+        public override ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            var inserted = eventData.Context?.ChangeTracker.Entries<SocialCase>()
+                .Count(entry => entry.State == EntityState.Unchanged && entry.Entity.Id > 0) ?? 0;
+            if (inserted > 0)
+            {
+                InsertsBeforeFailedCommit += inserted;
+                throw new InvalidOperationException("Synthetic failure before provider commit acknowledgement.");
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private sealed class CaseInserts : DbCommandInterceptor
+    {
+        internal int Attempts { get; private set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context is UtcAssignmentPilotDbContext
+                && eventData.CommandSource == CommandSource.SaveChanges
+                && command.CommandText.TrimStart().StartsWith("INSERT INTO ", StringComparison.Ordinal)
+                && command.CommandText.Contains("\"SocialCases\"", StringComparison.Ordinal))
+                Attempts++;
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private sealed record Probe(bool Target, HttpStatusCode Status, bool OriginalBearer);
+
+    private sealed class AuthorityProbes
+    {
+        private string? bearer;
+        private readonly ConcurrentQueue<Probe> records = new();
+        internal Func<Task>? AfterNextTarget { get; set; }
+        internal void Begin(string original)
+        {
+            records.Clear();
+            bearer = original;
+        }
+        internal Probe[] End()
+        {
+            bearer = null;
+            return records.ToArray();
+        }
+        internal async Task ObserveAsync(HttpRequestMessage request, HttpStatusCode status)
+        {
+            var target = request.RequestUri!.AbsolutePath.Contains("/memberships/", StringComparison.Ordinal);
+            if (bearer is { } original)
+                records.Enqueue(new(target, status,
+                    string.Equals(original, request.Headers.Authorization?.Parameter, StringComparison.Ordinal)));
+            if (target && status == HttpStatusCode.NoContent && AfterNextTarget is { } afterTarget)
+            {
+                AfterNextTarget = null;
+                await afterTarget();
+            }
+        }
+    }
+
+    private sealed class ObserveAuthority(AuthorityProbes probes) : DelegatingHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = await base.SendAsync(request, cancellationToken);
+            await probes.ObserveAsync(request, response.StatusCode);
+            return response;
+        }
+    }
+}

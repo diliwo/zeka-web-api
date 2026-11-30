@@ -357,8 +357,17 @@ public sealed class PostgreSqlClientRuntimeDatabase : IAsyncLifetime
     private const string MigratorPassword = "test-migrator-password";
     private const string RuntimePassword = "test-runtime-password";
     private const string RecoveryPassword = "test-recovery-password";
-    private readonly PostgreSqlContainer postgres = TenantDatabase.CreatePostgreSqlFixture();
+    private readonly PostgreSqlContainer postgres;
+
+    public PostgreSqlClientRuntimeDatabase() : this(null) { }
+
+    internal PostgreSqlClientRuntimeDatabase(string? pilotDatabase)
+    {
+        postgres = TenantDatabase.CreatePostgreSqlFixture(pilotDatabase);
+    }
+
     public string AdministratorConnectionString => postgres.GetConnectionString();
+    internal string MigratorConnectionString => Connection("zeka_client_migrator", MigratorPassword);
     public string RuntimeConnectionString => Connection("zeka_client_runtime", RuntimePassword);
     public string RecoveryConnectionString =>
         Connection("zeka_client_closure_recovery_test", RecoveryPassword);
@@ -369,7 +378,7 @@ public sealed class PostgreSqlClientRuntimeDatabase : IAsyncLifetime
         await ExecuteAdministratorAsync(ReadBootstrapScript("bootstrap-client-roles.sql"));
         await ExecuteAdministratorAsync(
             $"ALTER ROLE zeka_client_migrator PASSWORD '{MigratorPassword}'; ALTER ROLE zeka_client_runtime PASSWORD '{RuntimePassword}';");
-        await using var deployment = Deployment(Connection("zeka_client_migrator", MigratorPassword));
+        await using var deployment = Deployment(MigratorConnectionString);
         await deployment.Database.OpenConnectionAsync();
         await deployment.Database.ExecuteSqlRawAsync("SET ROLE zeka_client_owner");
         await deployment.Database.ExecuteSqlRawAsync(
