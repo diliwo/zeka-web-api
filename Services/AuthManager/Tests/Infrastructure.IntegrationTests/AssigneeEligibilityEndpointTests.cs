@@ -105,10 +105,10 @@ public sealed class AssigneeEligibilityEndpointTests
     public async Task Malformed_or_stale_local_decision_fails_closed_as_503()
     {
         await using var host = await TestHost.StartAsync();
-        host.Resolver.Decision = new("Unknown", "synthetic-v1", DateTimeOffset.UtcNow);
+        host.Resolver.Decision = new("Unknown", "synthetic-v1", host.Clock.GetUtcNow());
         Assert.Equal(HttpStatusCode.ServiceUnavailable,
             (await host.PostAsync(host.Token("valid"), ValidRequest())).StatusCode);
-        host.Resolver.Decision = new("All", "synthetic-v1", DateTimeOffset.UtcNow.AddSeconds(-3));
+        host.Resolver.Decision = new("All", "synthetic-v1", host.Clock.GetUtcNow().AddSeconds(-3));
         Assert.Equal(HttpStatusCode.ServiceUnavailable,
             (await host.PostAsync(host.Token("valid"), ValidRequest())).StatusCode);
     }
