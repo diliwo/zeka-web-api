@@ -16,7 +16,6 @@ namespace ClientManagement.Core.Interfaces
         IEnumerable<SocialCase> GetSupportsByClient(int id);
         bool GetNumberOfClientSupports(int id);
         void SoftDelete(SocialCase socialCase);
-        public Task<bool> DateAlreadyExists(int ClientId, DateTime date);
         public Task<bool> DateIsEarlierThanExistingDates(int ClientId, DateTime date);
         public Task<bool> DateIsEarlierThanExistingDates(int ClientId, DateTime date, int supportId);
         public Task<bool> EndDateIsGreaterThanStartDate(int? supportId, DateTime? endDate);

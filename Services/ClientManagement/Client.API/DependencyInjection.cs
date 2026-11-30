@@ -46,21 +46,19 @@ public static class DependencyInjection
         services.AddSwaggerGen(c => { c.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo { Title = "Client.API", Version = "v1" }); });
 
 
-        //Add Cors
-        services.AddCors(options =>
-        {
-            options.AddPolicy("CorsPolicy", policy =>
-            {
-                policy.AllowAnyHeader().AllowAnyMethod().AllowAnyOrigin();
-            });
-        });
-
-
         services.AddControllers();
         services.AddControllers().AddNewtonsoftJson(options =>
             options.SerializerSettings.ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore);
 
 
         return services;
+    }
+
+    public static void UseClientRequestPipeline(this WebApplication app)
+    {
+        app.UseAuthentication();
+        app.UseMiddleware<TenantAccessMiddleware>();
+        app.UseAuthorization();
+        app.MapControllers();
     }
 }

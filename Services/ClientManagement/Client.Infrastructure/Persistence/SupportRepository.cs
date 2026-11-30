@@ -110,18 +110,6 @@ namespace ClientManagement.Infrastructure.Persistence
             _context.SaveChanges();
         }
 
-        public async Task<bool> DateAlreadyExists(int ClientId,DateTime date)
-        {
-            var benefSupports = _context.Visible<ClientManagement.Core.Entities.SocialCase>().Where(b => b.ClientId == ClientId);
-
-            if (benefSupports == null)
-            {
-                return false;
-            }
-
-            return benefSupports.Any(s => DateTime.Compare(s.StartDate, date) == 0 && s.Softdelete != true);
-        }
-
         public async Task<bool> EndDateIsGreaterThanStartDate(int? supportId,DateTime? endDate)
         {
             var support = _context.Visible<ClientManagement.Core.Entities.SocialCase>().SingleOrDefault(b => b.Id == supportId);
