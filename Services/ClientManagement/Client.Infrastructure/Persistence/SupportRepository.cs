@@ -207,15 +207,6 @@ namespace ClientManagement.Infrastructure.Persistence
             return query;
         }
 
-        private string ConvertBilanJobsToString(IList<ProfessionalAssessment> jobs)
-        {
-            var result = "";
-            foreach (var job in jobs)
-            {
-                result += job.Profession.Name + "\n";
-            }
-            return result;
-        }
         public SocialCase GetWithDetails(int id)
         {
             return _context.Visible<ClientManagement.Core.Entities.SocialCase>().
