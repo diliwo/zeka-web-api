@@ -1,8 +1,11 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -15,6 +18,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Ocelot.Configuration.File;
 using Xunit;
+using Zeka.Authentication.Tests;
 using Zeka.Gateway;
 
 namespace Infrastructure.IntegrationTests;
@@ -55,6 +59,175 @@ public sealed class GatewayLocalStackHealthTests : GatewayTransportFixture
             var route = Assert.Single(routes, route => route.UpstreamPathTemplate == path);
             Assert.Equal(path, route.DownstreamPathTemplate);
             Assert.Equal(new[] { "POST" }, route.UpstreamHttpMethod);
+        }
+        await AssertProductionCorsAsync(repository);
+    }
+
+    private static async Task AssertProductionCorsAsync(DirectoryInfo repository)
+    {
+        var downstreamBuilder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+        downstreamBuilder.Logging.ClearProviders();
+        downstreamBuilder.Configuration.Sources.Clear();
+        downstreamBuilder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var legacy = downstreamBuilder.Build();
+        var legacyCalls = 0;
+        legacy.MapGet("/api/clients/search", () =>
+        {
+            Interlocked.Increment(ref legacyCalls);
+            return Results.NoContent();
+        });
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await legacy.StartAsync(deadline.Token);
+        var boundAddress = legacy.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+        var downstream = new Uri(boundAddress);
+
+        using var child = new Process();
+        using var reservation = new TcpListener(IPAddress.Loopback, 0);
+        var directory = Directory.CreateTempSubdirectory("zeka-gateway-production-");
+        var started = false;
+        Task? output = null;
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(directory.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var api = Path.Combine(repository.FullName, "ApiGateways", "Ocelot.ApiGateway");
+            var routeFile = JsonNode.Parse(File.ReadAllText(Path.Combine(api, "ocelot.json")),
+                documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip })!;
+            var route = Assert.Single(routeFile["Routes"]!.AsArray().Where(candidate =>
+                candidate?["UpstreamPathTemplate"]?.GetValue<string>() == "/clients/{url}"));
+            Assert.Equal("/api/clients/{url}", route!["DownstreamPathTemplate"]!.GetValue<string>());
+            Assert.Equal("http", route["DownstreamScheme"]!.GetValue<string>());
+            Assert.Equal("GET", Assert.Single(route["UpstreamHttpMethod"]!.AsArray())!.GetValue<string>().ToUpperInvariant());
+            var target = Assert.Single(route["DownstreamHostAndPorts"]!.AsArray())!;
+            target["Host"] = downstream.Host;
+            target["Port"] = downstream.Port;
+            File.WriteAllText(Path.Combine(directory.FullName, "ocelot.json"), routeFile.ToJsonString());
+            File.Copy(Path.Combine(api, "appsettings.json"), Path.Combine(directory.FullName, "appsettings.json"));
+
+            var certificatePath = Path.Combine(directory.FullName, "fixture.pfx");
+            using var certificates = new Certificates(certificatePath);
+            var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
+            var assembly = Path.Combine(api, "bin", configuration, "net8.0", "Ocelot.ApiGateway.dll");
+            Assert.True(File.Exists(assembly), "Build the production Gateway before running its pipeline test.");
+
+            reservation.Start();
+            var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                WorkingDirectory = directory.FullName, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            start.ArgumentList.Add(assembly);
+            start.Environment.Clear();
+            foreach (var variable in new[] { "PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "DOTNET_ROOT" })
+                if (Environment.GetEnvironmentVariable(variable) is { } value) start.Environment[variable] = value;
+            start.Environment["HOME"] = directory.FullName;
+            start.Environment["USERPROFILE"] = directory.FullName;
+            start.Environment["LOCALAPPDATA"] = directory.FullName;
+            start.Environment["ASPNETCORE_ENVIRONMENT"] = "LocalStack";
+            start.Environment["ASPNETCORE_URLS"] = "https://127.0.0.1:" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            start.Environment["Kestrel__Certificates__Default__Path"] = certificatePath;
+            using var authentication = new AuthenticationFixture();
+            foreach (var (key, value) in authentication.Configuration().AsEnumerable())
+                if (value is not null) start.Environment[key.Replace(":", "__")] = value;
+            // Any unexpected issuer probe stays on loopback.
+            var localAuth = new UriBuilder(downstream) { Scheme = Uri.UriSchemeHttps }.Uri.GetLeftPart(UriPartial.Authority);
+            start.Environment["Authentication__Issuer"] = localAuth;
+            start.Environment["Authentication__JwksUri"] = localAuth + "/.well-known/jwks.json";
+            start.Environment["GatewayBrowserTransport__Origin"] = Origin;
+            start.Environment["GatewayBrowserTransport__DownstreamOrigin"] = localAuth;
+            start.Environment["GatewayBrowserTransport__ClientPeers__0"] = "127.0.0.1";
+            child.StartInfo = start;
+            reservation.Stop();
+            started = child.Start();
+            Assert.True(started);
+            output = Task.WhenAll(child.StandardOutput.ReadToEndAsync(), child.StandardError.ReadToEndAsync());
+
+            using var client = CreateHttpsClient(certificates.Root, port);
+            while (true)
+            {
+                Assert.False(child.HasExited, "The production Gateway did not start.");
+                try
+                {
+                    using var alive = await client.GetAsync("/health/live", deadline.Token);
+                    Assert.Equal(HttpStatusCode.OK, alive.StatusCode);
+                    break;
+                }
+                catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.ConnectionError)
+                {
+                    await Task.Delay(50, deadline.Token);
+                }
+            }
+
+            using (var ready = await client.GetAsync("/health/ready", deadline.Token))
+                Assert.Equal(HttpStatusCode.OK, ready.StatusCode);
+
+            const string foreign = "https://other.example.invalid";
+            foreach (var disallowedOrigin in new[] { foreign, "null", Origin + ":9443" })
+            {
+                using var denied = await SendAsync(HttpMethod.Get, CsrfPath, disallowedOrigin);
+                Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+                Assert.True(denied.Headers.CacheControl?.NoStore);
+                AssertNoCors(denied);
+            }
+
+            // Keep the certificate DNS name and change only the request authority.
+            using (var wrongHost = await SendAsync(HttpMethod.Get, CsrfPath, foreign, new Uri(Origin).Host + ":9443"))
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, wrongHost.StatusCode);
+                Assert.True(wrongHost.Headers.CacheControl?.NoStore);
+                AssertNoCors(wrongHost);
+            }
+
+            foreach (var origin in new[] { null, Origin, foreign })
+            {
+                using var response = await SendAsync(HttpMethod.Get, "/clients/search", origin);
+                Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+                AssertNoCors(response);
+            }
+            Assert.Equal(3, Volatile.Read(ref legacyCalls));
+
+            using (var limited = await SendAsync(HttpMethod.Get, "/clients/search", "null"))
+            {
+                Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+                AssertNoCors(limited);
+            }
+            Assert.Equal(3, Volatile.Read(ref legacyCalls));
+
+            using (var preflight = await SendAsync(HttpMethod.Options, "/clients/search", foreign))
+            {
+                Assert.Equal(HttpStatusCode.NotFound, preflight.StatusCode);
+                AssertNoCors(preflight);
+            }
+            Assert.Equal(3, Volatile.Read(ref legacyCalls));
+            Assert.False(child.HasExited);
+
+            async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, string? origin, string? host = null)
+            {
+                using var request = new HttpRequestMessage(method, path);
+                if (origin is not null) request.Headers.TryAddWithoutValidation("Origin", origin);
+                if (host is not null) request.Headers.Host = host;
+                if (method == HttpMethod.Options) request.Headers.Add("Access-Control-Request-Method", "GET");
+                return await client.SendAsync(request, deadline.Token);
+            }
+        }
+        finally
+        {
+            if (started)
+            {
+                if (!child.HasExited) child.Kill(entireProcessTree: true);
+                await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                if (output is not null) await output;
+            }
+            directory.Delete(recursive: true);
+        }
+
+        static void AssertNoCors(HttpResponseMessage response)
+        {
+            Assert.False(response.Headers.Contains("Access-Control-Allow-Origin"));
+            Assert.False(response.Headers.Contains("Access-Control-Allow-Credentials"));
         }
     }
 
@@ -583,35 +756,10 @@ public abstract class GatewayTransportFixture
                 .Get<IServerAddressesFeature>()!.Addresses;
             var httpAddress = addresses.Single(address => address.StartsWith("http://", StringComparison.Ordinal));
             var tlsPort = new Uri(addresses.Single(address => address.StartsWith("https://", StringComparison.Ordinal))).Port;
-            var handler = new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                UseProxy = false,
-                UseCookies = false,
-                SslOptions = new SslClientAuthenticationOptions
-                {
-                    CertificateChainPolicy = new X509ChainPolicy
-                    {
-                        TrustMode = X509ChainTrustMode.CustomRootTrust,
-                        RevocationMode = X509RevocationMode.NoCheck,
-                        CustomTrustStore = { certificates.Root }
-                    }
-                },
-                ConnectCallback = async (_, token) =>
-                {
-                    var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
-                    try
-                    {
-                        await socket.ConnectAsync(IPAddress.Loopback, tlsPort, token);
-                        return new NetworkStream(socket, ownsSocket: true);
-                    }
-                    catch { socket.Dispose(); throw; }
-                }
-            };
             return new Host(app, routes, received, certificates,
                 new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
                 { BaseAddress = new Uri(httpAddress), Timeout = TimeSpan.FromSeconds(5) },
-                new HttpClient(handler) { BaseAddress = new Uri(Origin), Timeout = TimeSpan.FromSeconds(5) });
+                CreateHttpsClient(certificates.Root, tlsPort));
         }
         catch
         {
@@ -619,6 +767,36 @@ public abstract class GatewayTransportFixture
             certificates.Dispose();
             throw;
         }
+    }
+
+    protected static HttpClient CreateHttpsClient(X509Certificate2 root, int tlsPort)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseProxy = false,
+            UseCookies = false,
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                CertificateChainPolicy = new X509ChainPolicy
+                {
+                    TrustMode = X509ChainTrustMode.CustomRootTrust,
+                    RevocationMode = X509RevocationMode.NoCheck,
+                    CustomTrustStore = { root }
+                }
+            },
+            ConnectCallback = async (_, token) =>
+            {
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    await socket.ConnectAsync(IPAddress.Loopback, tlsPort, token);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch { socket.Dispose(); throw; }
+            }
+        };
+        return new HttpClient(handler) { BaseAddress = new Uri(Origin), Timeout = TimeSpan.FromSeconds(5) };
     }
 
     private static Dictionary<string, string?> Configuration()
@@ -694,7 +872,7 @@ public abstract class GatewayTransportFixture
         internal X509Certificate2 Root { get; }
         internal X509Certificate2 Server { get; }
 
-        internal Certificates()
+        internal Certificates(string? subprocessCertificatePath = null)
         {
             var now = DateTimeOffset.UtcNow;
             var root = new CertificateRequest("CN=W1 gateway test root", rootKey, HashAlgorithmName.SHA256,
@@ -717,7 +895,12 @@ public abstract class GatewayTransportFixture
             // Schannel needs an imported key handle rather than the original ephemeral RSA key.
             // DefaultKeySet is temporary (no PersistKeySet); fixture disposal owns the certificate.
             var encoded = keyedLeaf.Export(X509ContentType.Pkcs12);
-            try { Server = new X509Certificate2(encoded, (string?)null, X509KeyStorageFlags.DefaultKeySet); }
+            try
+            {
+                if (subprocessCertificatePath is not null)
+                    File.WriteAllBytes(subprocessCertificatePath, encoded);
+                Server = new X509Certificate2(encoded, (string?)null, X509KeyStorageFlags.DefaultKeySet);
+            }
             finally { CryptographicOperations.ZeroMemory(encoded); }
         }
 

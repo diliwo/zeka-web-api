@@ -43,11 +43,6 @@ if (app.Environment.IsDevelopment())
     app.UseSwagger();
     app.UseSwaggerUI();
 }
-app.UseCors("CorsPolicy");
-app.UseAuthentication();
-app.UseMiddleware<TenantAccessMiddleware>();
-app.UseAuthorization();
-
-app.MapControllers();
+app.UseClientRequestPipeline();
 
 app.Run();

@@ -21,7 +21,6 @@ public static class DependencyInjection
     {
         services.AddDatabaseDeveloperPageExceptionFilter();
         services.AddSingleton<ICurrentUserService, CurrentUserService>();
-        //services.AddScoped<IUser, CurrentUser>();
 
         var fluidConfigSection = configuration.GetSection("OrganizationInfos");
         fluidConfigSection["AssessmentTemplateFilePath"] = Path.Combine("Assets", "Templates", "AssessmentReport.liquid");
@@ -35,7 +34,6 @@ public static class DependencyInjection
         services.RegisterFluidProvider(fluidConfigSection);
 
         services.AddHttpContextAccessor();
-        //services.AddExceptionHandler<CustomExceptionHandler>();
 
         // Customise default API behaviour
         services.Configure<ApiBehaviorOptions>(options =>
@@ -46,21 +44,19 @@ public static class DependencyInjection
         services.AddSwaggerGen(c => { c.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo { Title = "Client.API", Version = "v1" }); });
 
 
-        //Add Cors
-        services.AddCors(options =>
-        {
-            options.AddPolicy("CorsPolicy", policy =>
-            {
-                policy.AllowAnyHeader().AllowAnyMethod().AllowAnyOrigin();
-            });
-        });
-
-
         services.AddControllers();
         services.AddControllers().AddNewtonsoftJson(options =>
             options.SerializerSettings.ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore);
 
 
         return services;
+    }
+
+    public static void UseClientRequestPipeline(this WebApplication app)
+    {
+        app.UseAuthentication();
+        app.UseMiddleware<TenantAccessMiddleware>();
+        app.UseAuthorization();
+        app.MapControllers();
     }
 }

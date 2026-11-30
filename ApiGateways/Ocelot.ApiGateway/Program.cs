@@ -10,14 +10,6 @@ using Zeka.Gateway;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddCors(options =>
-{
-    options.AddPolicy("CorsPolicy", policy =>
-    {
-        policy.AllowAnyHeader().AllowAnyMethod().AllowAnyOrigin();
-    });
-});
-
 builder.Host.ConfigureAppConfiguration((env, config) =>
 {
     config.AddJsonFile("ocelot.json", true, true);
@@ -39,7 +31,6 @@ if (app.Environment.IsDevelopment())
 }
 app.UseBrowserTransport();
 app.UseRouting();
-app.UseCors("CorsPolicy");
 app.UseAuthorization();
 
 app.MapControllers();
