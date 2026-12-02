@@ -1,4 +1,4 @@
-﻿using ClientManagement.Application.Common.Exceptions;
+using ClientManagement.Application.Common.Exceptions;
 using Microsoft.AspNetCore.Mvc;
 using ClientManagement.Core.Exceptions;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -17,6 +17,7 @@ namespace ClientManagement.API.Filters
                 { typeof(ValidationException), HandleValidationException },
                 { typeof(InvalidNissFormatException), HandleInvalidNissException },
                 { typeof(ClientAlreadyExists), HandleClientAlreadyExistsException },
+                { typeof(SocialCaseTimelineMutationException), HandleSocialCaseTimelineMutationException },
                 { typeof(NotFoundException), HandleNotFoundException },
                 { typeof(UnauthorizedAccessException), HandleUnauthorizedAccessException },
                 { typeof(ForbiddenAccessException), HandleForbiddenAccessException },
@@ -69,6 +70,18 @@ namespace ClientManagement.API.Filters
                 Status = StatusCodes.Status409Conflict,
                 Title = "A client with the supplied NISS already exists."
             });
+            context.ExceptionHandled = true;
+        }
+
+        private static void HandleSocialCaseTimelineMutationException(ExceptionContext context)
+        {
+            var details = new ProblemDetails
+            {
+                Status = StatusCodes.Status409Conflict,
+                Title = "Social case timeline changes are unavailable."
+            };
+            details.Extensions["reason"] = SocialCaseTimelineMutationException.Reason;
+            context.Result = new ConflictObjectResult(details);
             context.ExceptionHandled = true;
         }
 

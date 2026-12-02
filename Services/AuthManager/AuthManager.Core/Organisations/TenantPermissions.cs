@@ -6,6 +6,7 @@ namespace AuthManager.Core.Organisations;
 public static class TenantPermissions
 {
     public const string OrganisationExport = "Organisations.Export";
+    public const string ClientManageAssignments = "Clients.ManageAssignments";
 
     private static readonly string[] View = ["Clients.ViewAssigned", "Clients.ViewAll"];
     private static readonly string[] AdministrationView =
@@ -39,6 +40,12 @@ public static class TenantPermissions
                 .ToFrozenSet(StringComparer.Ordinal)
         }.ToFrozenDictionary(StringComparer.Ordinal);
 
+    private static readonly FrozenSet<string> OwnerWithAssignmentAuthority =
+        Grants["Owner"].Append(ClientManageAssignments).ToFrozenSet(StringComparer.Ordinal);
+
+    private static readonly FrozenSet<string> AdminWithAssignmentAuthority =
+        Grants["Admin"].Append(ClientManageAssignments).ToFrozenSet(StringComparer.Ordinal);
+
     public static IReadOnlySet<string>? Resolve(string roleCode) =>
         Grants.GetValueOrDefault(roleCode);
 
@@ -51,11 +58,21 @@ public static class TenantPermissions
             return permissionSetId == PermissionSet.StaffProjectionWorkerId
                 && StringComparer.Ordinal.Equals(roleCode, PermissionSet.StaffProjectionWorkerCode)
                     ? Resolve(roleCode) : null;
+
+        if (permissionSetId == PermissionSet.OrganisationOwnerId
+            && StringComparer.Ordinal.Equals(roleCode, "Owner"))
+            return OwnerWithAssignmentAuthority;
+
+        if (permissionSetId == PermissionSet.OrganisationAdministratorId
+            && StringComparer.Ordinal.Equals(roleCode, "Admin"))
+            return AdminWithAssignmentAuthority;
+
         return Resolve(roleCode);
     }
 
     public static bool IsKnown(string permission) =>
-        Grants.Values.Any(permissions => permissions.Contains(permission));
+        StringComparer.Ordinal.Equals(permission, ClientManageAssignments)
+        || Grants.Values.Any(permissions => permissions.Contains(permission));
 
     /// <summary>
     /// Bounded v1 delegation contract. The persistence model is generic, but only the

@@ -30,7 +30,10 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
             .UseNpgsql(collisionDatabase.ConnectionString).Options;
         var organisation = Guid.NewGuid(); var membership = Guid.NewGuid();
         int supportId; int clientId; int otherClientId; int workerId;
-        var start = DateTime.Today.AddDays(-4);
+        var start = DateTime.SpecifyKind(DateTime.Today.AddDays(-4).AddHours(13).AddTicks(1_234_560),
+            DateTimeKind.Unspecified);
+        var end = DateTime.SpecifyKind(DateTime.Today.AddDays(2).AddHours(12).AddTicks(6_543_210),
+            DateTimeKind.Unspecified);
         await using (var seed = new ApplicationDbContext(collisionOptions, TenantEnforcementTests.Scope(organisation)))
         {
             var client = SyntheticClient.Create(SyntheticClient.Niss(sequence: 81));
@@ -44,7 +47,7 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
             var earlier = new SocialCase(client, DateTime.Today.AddDays(-10), worker, "earlier")
                 { EndDate = DateTime.Today.AddDays(-5) };
             seed.Add(earlier); await seed.SaveChangesAsync();
-            var support = new SocialCase(client, start, worker, "original");
+            var support = new SocialCase(client, start, worker, "original") { EndDate = end };
             seed.Add(support); await seed.SaveChangesAsync();
             supportId = support.Id; clientId = client.Id; otherClientId = otherClient.Id; workerId = worker.Id;
         }
@@ -54,27 +57,26 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
         await using (var database = new ApplicationDbContext(collisionOptions, scope, operation))
         {
             var repository = new RepositoryManager(database);
-            var handler = new UpsertSupportCommand.UpsertSupportCommandHandler(repository, null!, new LegacyIsolatedLock(database));
-            var date = DateTime.Today.AddDays(-3);
+            var handler = new UpsertSupportCommand.UpsertSupportCommandHandler(repository,
+                new LegacyIsolatedLock(database), operation);
             var matching = new UpsertSupportCommand { SupportId = supportId, ClientId = clientId,
-                SocialWorkerId = workerId, StartDate = date, Note = "updated" };
+                SocialWorkerId = workerId, StartDate = start, EndDate = end, Note = "updated" };
             Assert.Equal(supportId, await handler.Handle(matching, default));
             database.ChangeTracker.Clear();
 
-            var invalidDate = new UpsertSupportCommand { SupportId = supportId, ClientId = clientId,
-                SocialWorkerId = workerId, StartDate = DateTime.Today.AddDays(-6), Note = "invalid-date" };
-            await Assert.ThrowsAsync<ValidationException>(() => handler.Handle(invalidDate, default));
-            Assert.False(database.ChangeTracker.HasChanges());
-
             foreach (var mismatch in new[]
             {
-                new UpsertSupportCommand { SupportId = supportId, ClientId = otherClientId,
-                    SocialWorkerId = workerId, StartDate = date.AddDays(1), Note = "forged-client" },
                 new UpsertSupportCommand { SupportId = supportId, ClientId = clientId,
-                    SocialWorkerId = workerId + 1, StartDate = date.AddDays(1), Note = "forged-worker" }
+                    SocialWorkerId = workerId, StartDate = start.AddTicks(-10), EndDate = end, Note = "changed-start" },
+                new UpsertSupportCommand { SupportId = supportId, ClientId = clientId,
+                    SocialWorkerId = workerId, StartDate = start, EndDate = null, Note = "reopen" },
+                new UpsertSupportCommand { SupportId = supportId, ClientId = otherClientId,
+                    SocialWorkerId = workerId, StartDate = start, EndDate = end, Note = "forged-client" },
+                new UpsertSupportCommand { SupportId = supportId, ClientId = clientId,
+                    SocialWorkerId = workerId + 1, StartDate = start, EndDate = end, Note = "forged-worker" }
             })
             {
-                await Assert.ThrowsAsync<ValidationException>(() => handler.Handle(mismatch, default));
+                await Assert.ThrowsAsync<SocialCaseTimelineMutationException>(() => handler.Handle(mismatch, default));
                 Assert.False(database.ChangeTracker.HasChanges());
             }
         }
@@ -84,8 +86,13 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
         Assert.Equal(clientId, saved.ClientId);
         Assert.Equal(workerId, saved.SocialWorkerId);
         Assert.Equal(organisation, saved.OrganisationId);
+        Assert.Equal(start, saved.StartDate);
+        Assert.Equal(end, saved.EndDate);
+        Assert.False(saved.Softdelete);
         Assert.Equal("updated", saved.Note);
         Assert.Equal(0, await verify.SocialCases.CountAsync(s => s.ClientId == otherClientId));
+        var historical = await verify.SocialCases.SingleAsync(s => s.ClientId == clientId && s.Id != supportId);
+        Assert.Equal("earlier", historical.Note);
         }
         finally { await collisionDatabase.DisposeAsync(); }
     }
@@ -96,10 +103,11 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
     {
         var ownOrganisation = Guid.NewGuid(); var otherOrganisation = Guid.NewGuid(); var membership = Guid.NewGuid();
         int hiddenId; int hiddenClientId; int hiddenWorkerId;
+        var start = DateTime.SpecifyKind(DateTime.Today.AddDays(-2), DateTimeKind.Unspecified);
         await using (var seed = new ApplicationDbContext(Options, TenantEnforcementTests.Scope(otherOrganisation)))
         {
             var hidden = new SocialCase(SyntheticClient.Create(SyntheticClient.Niss(sequence: 83)),
-                DateTime.Today.AddDays(-2), Worker(Guid.NewGuid(), "hidden"), "original");
+                start, Worker(Guid.NewGuid(), "hidden"), "original");
             seed.Add(hidden); await seed.SaveChangesAsync();
             hiddenId = hidden.Id; hiddenClientId = hidden.ClientId; hiddenWorkerId = hidden.SocialWorkerId;
         }
@@ -107,13 +115,14 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
         var operation = await Operation(ownOrganisation, membership, all, scope);
         await using (var database = new ApplicationDbContext(Options, scope, operation))
         {
-            var handler = new UpsertSupportCommand.UpsertSupportCommandHandler(new RepositoryManager(database), null!, new LegacyIsolatedLock(database));
+            var handler = new UpsertSupportCommand.UpsertSupportCommandHandler(new RepositoryManager(database),
+                new LegacyIsolatedLock(database), operation);
             foreach (var id in new[] { hiddenId, int.MaxValue })
             {
                 var command = new UpsertSupportCommand { SupportId = id, ClientId = hiddenClientId,
-                    SocialWorkerId = hiddenWorkerId, StartDate = DateTime.Today, Note = "forged" };
+                    SocialWorkerId = hiddenWorkerId, StartDate = start, EndDate = null, Note = "forged" };
                 var error = await Assert.ThrowsAsync<NotFoundException>(() => handler.Handle(command, default));
-                Assert.Contains("SocialCase", error.Message);
+                Assert.Equal("The specified support was not found.", error.Message);
                 Assert.False(database.ChangeTracker.HasChanges());
             }
         }
@@ -126,10 +135,11 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
     {
         var organisation = Guid.NewGuid(); var membership = Guid.NewGuid();
         int supportId; int clientId; int workerId;
+        var start = DateTime.SpecifyKind(DateTime.Today.AddDays(-4).AddHours(13), DateTimeKind.Unspecified);
         await using (var seed = new ApplicationDbContext(Options, TenantEnforcementTests.Scope(organisation)))
         {
             var support = new SocialCase(SyntheticClient.Create(SyntheticClient.Niss(sequence: 84)),
-                DateTime.Today.AddDays(-4), Worker(membership, "assigned"), "original");
+                start, Worker(membership, "assigned"), "original");
             seed.Add(support);
             await seed.SaveChangesAsync();
             supportId = support.Id; clientId = support.ClientId; workerId = support.SocialWorkerId;
@@ -159,9 +169,10 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
             var operation = await Operation(organisation, membership, true, scope);
             await using var database = new ApplicationDbContext(Options, scope, operation);
             var command = new UpsertSupportCommand { SupportId = supportId, ClientId = clientId,
-                SocialWorkerId = workerId, StartDate = DateTime.Today.AddDays(-2), Note = "should-rollback" };
+                SocialWorkerId = workerId, StartDate = start, EndDate = null, Note = "should-rollback" };
             await Assert.ThrowsAsync<DbUpdateException>(() =>
-                new UpsertSupportCommand.UpsertSupportCommandHandler(new RepositoryManager(database), null!, new LegacyIsolatedLock(database))
+                new UpsertSupportCommand.UpsertSupportCommandHandler(new RepositoryManager(database),
+                    new LegacyIsolatedLock(database), operation)
                     .Handle(command, default));
         }
         finally
@@ -177,7 +188,8 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
         var saved = await verify.SocialCases.SingleAsync(s => s.Id == supportId);
         Assert.Equal(clientId, saved.ClientId);
         Assert.Equal(workerId, saved.SocialWorkerId);
-        Assert.Equal(DateTime.Today.AddDays(-4), saved.StartDate.Date);
+        Assert.Equal(start, saved.StartDate);
+        Assert.Null(saved.EndDate);
         Assert.Equal("original", saved.Note);
         Assert.Equal(1, await verify.SocialCases.CountAsync());
     }
@@ -224,26 +236,46 @@ public sealed class CurrentAssignmentTests(TenantDatabase fixture) : IClassFixtu
     }
 
     [Theory]
-    [InlineData("open", true)] [InlineData("future-end", true)]
-    [InlineData("future-start", false)] [InlineData("ended", false)]
-    public async Task Support_persistence_uses_the_canonical_rule_when_closing_the_previous_support(string scenario, bool current)
+    [InlineData("open")] [InlineData("future-end")]
+    [InlineData("future-start")] [InlineData("ended")]
+    public async Task Refused_support_creation_preserves_the_predecessor(string scenario)
     {
-        var organisation = Guid.NewGuid();
-        await using var database = new ApplicationDbContext(Options, TenantEnforcementTests.Scope(organisation));
-        var client = SyntheticClient.Create(SyntheticClient.Niss(sequence: 77));
-        var worker = Worker(Guid.NewGuid(), "renamed");
-        var previous = new SocialCase(client,
-            scenario == "future-start" ? DateTime.Today.AddDays(1) : DateTime.Today.AddDays(-1), worker);
-        previous.EndDate = scenario == "future-end" ? DateTime.Today.AddDays(3)
-            : scenario == "ended" ? DateTime.Today : null;
-        var originalEnd = previous.EndDate;
-        database.Add(previous);
-        await database.SaveChangesAsync();
-        var next = new SocialCase(client, DateTime.Today.AddDays(7), worker);
-        new SupportRepository(database).Persist(next);
+        var organisation = Guid.NewGuid(); var membership = Guid.NewGuid();
+        var today = DateTime.SpecifyKind(DateTime.Today, DateTimeKind.Unspecified);
+        var originalStart = scenario == "future-start" ? today.AddDays(1) : today.AddDays(-1);
+        DateTime? originalEnd = scenario == "future-end" ? today.AddDays(3)
+            : scenario == "ended" ? today : null;
+        int caseId; int clientId; int workerId;
+        await using (var seed = new ApplicationDbContext(Options, TenantEnforcementTests.Scope(organisation)))
+        {
+            var client = SyntheticClient.Create(SyntheticClient.Niss(sequence: 77));
+            var worker = Worker(membership, "renamed");
+            var previous = new SocialCase(client, originalStart, worker, "predecessor") { EndDate = originalEnd };
+            seed.Add(previous);
+            await seed.SaveChangesAsync();
+            (caseId, clientId, workerId) = (previous.Id, client.Id, worker.Id);
+        }
+
+        var scope = new TenantContextScope();
+        var operation = await Operation(organisation, membership, true, scope);
+        await using var database = new ApplicationDbContext(Options, scope, operation);
+        var handler = new UpsertSupportCommand.UpsertSupportCommandHandler(new RepositoryManager(database),
+            new LegacyIsolatedLock(database), operation);
+        await Assert.ThrowsAsync<SocialCaseTimelineMutationException>(() => handler.Handle(new UpsertSupportCommand
+        {
+            ClientId = clientId, SocialWorkerId = workerId, StartDate = today.AddDays(7),
+            EndDate = null, Note = "proposed successor"
+        }, default));
+        Assert.False(database.ChangeTracker.HasChanges());
+
         await using var verification = new ApplicationDbContext(Options, TenantEnforcementTests.Scope(organisation));
-        var persisted = await verification.SocialCases.SingleAsync(x => x.Id == previous.Id);
-        Assert.Equal(current ? next.StartDate.AddDays(-1) : originalEnd, persisted.EndDate);
+        var persisted = await verification.SocialCases.SingleAsync(x => x.ClientId == clientId);
+        Assert.Equal(caseId, persisted.Id);
+        Assert.Equal(workerId, persisted.SocialWorkerId);
+        Assert.Equal(originalStart, persisted.StartDate);
+        Assert.Equal(originalEnd, persisted.EndDate);
+        Assert.Equal("predecessor", persisted.Note);
+        Assert.False(persisted.Softdelete);
     }
 
     [Theory]

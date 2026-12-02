@@ -39,9 +39,7 @@ public static class DependencyInjection
         services.Configure<ApiBehaviorOptions>(options =>
             options.SuppressModelStateInvalidFilter = true);
 
-        services.AddEndpointsApiExplorer();
-
-        services.AddSwaggerGen(c => { c.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo { Title = "Client.API", Version = "v1" }); });
+        services.AddClientOpenApi();
 
 
         services.AddControllers();
@@ -50,6 +48,16 @@ public static class DependencyInjection
 
 
         return services;
+    }
+
+    public static IServiceCollection AddClientOpenApi(this IServiceCollection services)
+    {
+        services.AddEndpointsApiExplorer();
+        return services.AddSwaggerGen(options =>
+        {
+            options.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo { Title = "Client.API", Version = "v1" });
+            options.OperationFilter<Controllers.SupportNoteOperationFilter>();
+        });
     }
 
     public static void UseClientRequestPipeline(this WebApplication app)

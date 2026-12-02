@@ -36,7 +36,10 @@ public static class ClientRequestActivityClassifier
 
     public static bool RequiresNonReplayingOrdinary(Type requestType) =>
         requestType == typeof(ClientManagement.Application.ActionWrites.RecordInteractionCommand)
-        || requestType == typeof(ClientManagement.Application.ActionWrites.ActionChangeCommand);
+        || requestType == typeof(ClientManagement.Application.ActionWrites.ActionChangeCommand)
+        || requestType == typeof(ClientManagement.Application.Supports.Commands.CloseTrack.CloseSupportCommand)
+        || requestType == typeof(ClientManagement.Application.Supports.Commands.DeleteSupport.DeleteSupportCommand)
+        || requestType == typeof(ClientManagement.Application.Supports.Commands.UpsertSupport.UpsertSupportCommand);
 
     private static readonly HashSet<string> NonMutatingCommandTypeNames = new(StringComparer.Ordinal)
     {

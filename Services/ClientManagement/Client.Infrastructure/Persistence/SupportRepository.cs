@@ -19,29 +19,16 @@ namespace ClientManagement.Infrastructure.Persistence
             _context = context;
         }
 
-        public void Persist(SocialCase socialCase)
+        public Task<SocialCase?> GetForNoteUpdateAsync(Guid organisationId, int clientId, int supportId,
+            Guid? assignedMembershipId, CancellationToken cancellationToken)
         {
-            if (socialCase.Id == default(int))
-            {
-                if (GetNumberOfClientSupports(socialCase.Client.Id))
-                {
-                    var previousSupport = GetLastSupportForClient(socialCase.Client.Id);
+            var cases = _context.Visible<SocialCase>().AsTracking().Where(s => s.OrganisationId == organisationId
+                && s.ClientId == clientId && s.Id == supportId && !s.Softdelete && !s.Client.Softdelete);
+            if (assignedMembershipId is { } membershipId)
+                cases = cases.Where(s => !s.SocialWorker.Softdelete
+                    && s.SocialWorker.OrganisationMembershipId == membershipId);
 
-                    if (previousSupport.IsActif)
-                    {
-                        previousSupport.EndDate = socialCase.StartDate.AddDays(-1);
-
-                        _context.SocialCases.Update(previousSupport);
-                    }
-                }
-                _context.SocialCases.Add(socialCase);
-            }
-            else
-            {
-                _context.SocialCases.Update(socialCase);
-            }
-
-            _context.SaveChanges();
+            return cases.SingleOrDefaultAsync(cancellationToken);
         }
 
         public SocialCase Get(int id)
@@ -90,74 +77,6 @@ namespace ClientManagement.Infrastructure.Persistence
             {
                 result = true;
             }
-
-            return result;
-        }
-
-        public void SoftDelete(SocialCase socialCase)
-        {
-            if (socialCase.Softdelete)
-            {
-                socialCase.Softdelete = false;
-            }
-            else
-            {
-                socialCase.Softdelete = true;
-            }
-
-            _context.SocialCases.Update(socialCase);
-
-            _context.SaveChanges();
-        }
-
-        public async Task<bool> EndDateIsGreaterThanStartDate(int? supportId,DateTime? endDate)
-        {
-            var support = _context.Visible<ClientManagement.Core.Entities.SocialCase>().SingleOrDefault(b => b.Id == supportId);
-
-            if (support == null)
-            {
-                return false;
-            }
-
-            var result = DateTime.Compare((DateTime) endDate.Value.Date,support.StartDate.Date) >= 0;
-
-            return result;
-        }
-
-        public async Task<bool> DateIsEarlierThanExistingDates(int ClientId, DateTime date)
-        {
-            var benefSupports = await _context.Visible<ClientManagement.Core.Entities.SocialCase>().Where(b => b.Softdelete != true && b.ClientId == ClientId).ToListAsync(); ;
-
-            return await AreDateConsistent(benefSupports, date);
-        }
-
-        public async Task<bool> DateIsEarlierThanExistingDates(int ClientId, DateTime date, int supportId)
-        {
-            var benefSupports = await _context.Visible<ClientManagement.Core.Entities.SocialCase>().Where(b => b.Softdelete != true && b.ClientId == ClientId && b.Id != supportId).ToListAsync();
-
-            return await AreDateConsistent(benefSupports, date);
-        }
-
-        private async Task<bool> AreDateConsistent(List<SocialCase> supports, DateTime date)
-        {
-            bool result = false;
-
-            if (supports == null)
-            {
-                return result;
-            }
-
-            var activeSupport = supports.Find(s => s.IsActif);
-
-            if (activeSupport is not null && DateTime.Compare(date, activeSupport.StartDate) <= 0)
-            {
-                result = true;
-            }
-            else
-            {
-                result = supports.Any(s => s.Softdelete != true && DateTime.Compare(date, (s.EndDate != null) ? (DateTime) s.EndDate : DateTime.MinValue) <= 0);
-            }
-
 
             return result;
         }

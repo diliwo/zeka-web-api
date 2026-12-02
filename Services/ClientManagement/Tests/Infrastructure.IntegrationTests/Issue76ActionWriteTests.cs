@@ -2,6 +2,7 @@ using ClientManagement.Application;
 using ClientManagement.Application.ActionWrites;
 using ClientManagement.Application.Common.Authorization;
 using ClientManagement.Application.Common.Behaviours;
+using ClientManagement.Application.Common.Exceptions;
 using ClientManagement.Application.Supports.Commands.UpsertSupport;
 using ClientManagement.Application.Supports.Commands.CloseTrack;
 using ClientManagement.Application.Supports.Commands.DeleteSupport;
@@ -670,7 +671,7 @@ public sealed class Issue76ActionWriteTests(PostgreSqlClientRuntimeDatabase data
     }
 
     [Fact]
-    public async Task Parent_lock_discards_prelock_tracked_case_before_legacy_update()
+    public async Task Parent_lock_discards_prelock_tracked_case_before_note_update()
     {
         var organisation = Guid.NewGuid(); var actor = Guid.NewGuid();
         var seed = await Seed(organisation, actor);
@@ -679,28 +680,28 @@ public sealed class Issue76ActionWriteTests(PostgreSqlClientRuntimeDatabase data
         await Establish(scope.ServiceProvider);
         var executor = scope.ServiceProvider.GetRequiredService<ITenantTransactionExecutor>();
         var repository = scope.ServiceProvider.GetRequiredService<IRepositoryManager>();
-        await executor.ExecuteOrdinaryOnceAsync(token =>
+        var trackedBeforeLock = await executor.ExecuteOrdinaryOnceAsync(token =>
         {
-            Assert.Equal("legacy note", repository.Support.Get(seed.CaseId)!.Note);
-            return Task.FromResult(true);
+            var original = repository.Support.Get(seed.CaseId)!;
+            Assert.Equal("legacy note", original.Note);
+            return Task.FromResult(original);
         }, default);
         // The same scoped DbContext retains the earlier tracked row while another writer commits.
+        var committedStart = trackedBeforeLock.StartDate.AddHours(3);
+        await SetCaseStartDate(organisation, seed.CaseId, committedStart);
         await SetCaseNote(organisation, seed.CaseId, "committed concurrent note");
-        await executor.ExecuteOrdinaryOnceAsync(async token =>
-        {
-            await scope.ServiceProvider.GetRequiredService<IClientParentLock>()
-                .LockAsync(seed.ClientId, token);
-            var current = repository.Support.Get(seed.CaseId)!;
-            current.ReasonOfClosure = "Synthetic close";
-            repository.Support.Persist(current);
-            await repository.SaveAsync();
-            return true;
-        }, default);
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseNpgsql(database.AdministratorConnectionString).Options;
-        await using var verify = new ApplicationDbContext(options, TenantEnforcementTests.Scope(organisation));
-        Assert.Equal("committed concurrent note", (await verify.SocialCases
-            .SingleAsync(x => x.Id == seed.CaseId)).Note);
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+        await Assert.ThrowsAsync<SocialCaseTimelineMutationException>(() =>
+            sender.Send(NoteEdit(trackedBeforeLock, "stale note edit")));
+        var afterRefusal = await ReadCase(organisation, seed.CaseId);
+        Assert.Equal(committedStart, afterRefusal.StartDate);
+        Assert.Equal("committed concurrent note", afterRefusal.Note);
+        Assert.Equal(seed.CaseId, await sender.Send(NoteEdit(afterRefusal, "current note edit")));
+        var saved = await ReadCase(organisation, seed.CaseId);
+        Assert.Equal("current note edit", saved.Note);
+        Assert.Equal(committedStart, saved.StartDate);
+        Assert.Equal(afterRefusal.EndDate, saved.EndDate);
+        Assert.Equal(seed.WorkerId, saved.SocialWorkerId);
     }
 
     [Fact]
@@ -732,36 +733,36 @@ public sealed class Issue76ActionWriteTests(PostgreSqlClientRuntimeDatabase data
         Assert.Equal(0, await Count<Interaction>(organisation));
         Assert.Equal(0, await Count<IdempotencyReceipt>(organisation));
 
+        var original = await ReadCase(organisation, seed.CaseId);
         var locked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var hold = Task.Run(async () =>
-        {
-            await using var scope = providerA.CreateAsyncScope();
-            await Establish(scope.ServiceProvider);
-            await scope.ServiceProvider.GetRequiredService<ITenantTransactionExecutor>()
-                .ExecuteOrdinaryOnceAsync(async token =>
-                {
-                    await scope.ServiceProvider.GetRequiredService<IClientParentLock>()
-                        .LockAsync(seed.ClientId, token);
-                    locked.SetResult();
-                    await release.Task.WaitAsync(token);
-                    return true;
-                }, default);
-        });
+        var holderProcessId = 0;
+        // The holder takes only the Client row lock, so org-wide serialization cannot satisfy this test.
+        var hold = HoldRowLock(organisation, "Clients", "Id", seed.ClientId, locked, release,
+            processId => holderProcessId = processId);
         await locked.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var support = Task.Run(() => Send(providerB, new UpsertSupportCommand
-        {
-            SupportId = seed.CaseId, ClientId = seed.ClientId, SocialWorkerId = seed.WorkerId,
-            StartDate = DateTime.Today.AddDays(-2), Note = "serialized-support"
-        }));
+        using var stopProbe = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var support = Send(providerB, NoteEdit(original, "serialized-support"));
         try
         {
-            await Task.Delay(150);
+            var observation = ObserveParentLockWait(Task.CompletedTask, holderProcessId, stopProbe.Token);
+            var reached = await Task.WhenAny(observation, support, hold);
+            await reached;
+            Assert.Same(observation, reached);
             Assert.False(support.IsCompleted);
         }
-        finally { release.TrySetResult(); }
+        finally
+        {
+            stopProbe.Cancel();
+            release.TrySetResult();
+        }
         await hold.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(seed.CaseId, await support.WaitAsync(TimeSpan.FromSeconds(5)));
+        var saved = await ReadCase(organisation, seed.CaseId);
+        Assert.Equal("serialized-support", saved.Note);
+        Assert.Equal(original.StartDate, saved.StartDate);
+        Assert.Equal(original.EndDate, saved.EndDate);
+        Assert.Equal(original.SocialWorkerId, saved.SocialWorkerId);
     }
 
     [Theory]
@@ -769,51 +770,49 @@ public sealed class Issue76ActionWriteTests(PostgreSqlClientRuntimeDatabase data
     [InlineData("close")]
     [InlineData("delete")]
     [InlineData("restore")]
-    public async Task Every_other_support_writer_waits_for_same_client_parent_lock(string operation)
+    public async Task Legacy_timeline_writers_are_refused_without_changing_synthetic_history(string operation)
     {
         var organisation = Guid.NewGuid(); var actor = Guid.NewGuid();
         var seed = await Seed(organisation, actor);
+        await AddPreviousCase(organisation, seed);
         if (operation == "restore") await SetCaseSoftDelete(organisation, seed.CaseId, true);
-        await using var writer = Provider(organisation, actor);
-        var locked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        // No organisation advisory fence in the holder: this isolates the Client row lock.
-        var hold = HoldRowLock(organisation, "Clients", "Id", seed.ClientId, locked, release);
-        await locked.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var attempt = Task.Run(async () =>
+        var original = await ReadCase(organisation, seed.CaseId);
+        var probe = new NotificationProbe();
+        await using var writer = Provider(organisation, actor, notificationProbe: probe);
+        var nextDay = original.StartDate.AddDays(10);
+
+        switch (operation)
         {
-            started.SetResult();
-            switch (operation)
-            {
-                case "create":
-                    await Send(writer, new UpsertSupportCommand
-                    {
-                        ClientId = seed.ClientId, SocialWorkerId = seed.WorkerId,
-                        StartDate = DateTime.Today.AddDays(1), Note = "next support"
-                    });
-                    break;
-                case "close":
-                    await Send(writer, new CloseSupportCommand
-                    {
-                        SupportId = seed.CaseId, EndDate = DateTime.Today.AddDays(1),
-                        ReasonOfClosure = "Synthetic closure"
-                    });
-                    break;
-                default:
-                    await SendUnvalued(writer, new DeleteSupportCommand { Id = seed.CaseId });
-                    break;
-            }
-        });
-        await started.Task;
-        try
-        {
-            await Task.Delay(150);
-            Assert.False(attempt.IsCompleted);
+            case "create":
+                await Assert.ThrowsAsync<SocialCaseTimelineMutationException>(() => Send(writer, new UpsertSupportCommand
+                {
+                    ClientId = seed.ClientId, SocialWorkerId = seed.WorkerId,
+                    StartDate = nextDay, EndDate = null, Note = "next support"
+                }));
+                break;
+            case "close":
+                await Assert.ThrowsAsync<SocialCaseTimelineMutationException>(() => Send(writer, new CloseSupportCommand
+                {
+                    SupportId = seed.CaseId, EndDate = nextDay, ReasonOfClosure = "Synthetic closure"
+                }));
+                break;
+            default:
+                for (var attempt = 0; attempt < 2; attempt++)
+                    await Assert.ThrowsAsync<SocialCaseTimelineMutationException>(() =>
+                        SendUnvalued(writer, new DeleteSupportCommand { Id = seed.CaseId }));
+                break;
         }
-        finally { release.TrySetResult(); }
-        await hold.WaitAsync(TimeSpan.FromSeconds(5));
-        await attempt.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var after = await ReadCase(organisation, seed.CaseId);
+        Assert.Equal(original.ClientId, after.ClientId);
+        Assert.Equal(original.SocialWorkerId, after.SocialWorkerId);
+        Assert.Equal(original.StartDate, after.StartDate);
+        Assert.Equal(original.EndDate, after.EndDate);
+        Assert.Equal(original.Softdelete, after.Softdelete);
+        Assert.Equal(original.Note, after.Note);
+        Assert.Equal(original.ReasonOfClosure, after.ReasonOfClosure);
+        Assert.Equal(2, await Count<SocialCase>(organisation));
+        Assert.Equal(0, probe.Count);
     }
 
     [Fact]
@@ -856,37 +855,46 @@ public sealed class Issue76ActionWriteTests(PostgreSqlClientRuntimeDatabase data
     }
 
     [Fact]
-    public async Task Delete_notification_is_published_only_after_successful_commit()
+    public async Task Deferred_commit_failure_rolls_back_note_without_assignment_notifications()
     {
         var organisation = Guid.NewGuid(); var actor = Guid.NewGuid();
         var seed = await Seed(organisation, actor);
         await AddPreviousCase(organisation, seed);
+        var original = await ReadCase(organisation, seed.CaseId);
         var probe = new NotificationProbe();
         await using var provider = Provider(organisation, actor, notificationProbe: probe);
         await database.ExecuteAdministratorAsync("""
-            CREATE FUNCTION public.issue76_fail_deferred_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+            CREATE FUNCTION public.issue76_fail_deferred_note() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'synthetic deferred rollback'; END $$;
-            CREATE CONSTRAINT TRIGGER issue76_fail_deferred_delete
+            CREATE CONSTRAINT TRIGGER issue76_fail_deferred_note
               AFTER UPDATE ON public."SocialCases" DEFERRABLE INITIALLY DEFERRED
-              FOR EACH ROW EXECUTE FUNCTION public.issue76_fail_deferred_delete();
+              FOR EACH ROW EXECUTE FUNCTION public.issue76_fail_deferred_note();
             """);
         try
         {
-            await Assert.ThrowsAnyAsync<Exception>(() => SendUnvalued(provider,
-                new DeleteSupportCommand { Id = seed.CaseId }));
+            var failure = await Assert.ThrowsAsync<TenantCommitIndeterminateException>(() =>
+                Send(provider, NoteEdit(original, "will rollback")));
+            Assert.Equal(PostgresErrorCodes.RaiseException, Assert.IsType<PostgresException>(failure.InnerException).SqlState);
         }
         finally
         {
             await database.ExecuteAdministratorAsync("""
-                DROP TRIGGER issue76_fail_deferred_delete ON public."SocialCases";
-                DROP FUNCTION public.issue76_fail_deferred_delete();
+                DROP TRIGGER issue76_fail_deferred_note ON public."SocialCases";
+                DROP FUNCTION public.issue76_fail_deferred_note();
                 """);
         }
         Assert.Equal(0, probe.Count);
-        Assert.False(await CaseDeleted(organisation, seed.CaseId));
-        await SendUnvalued(provider, new DeleteSupportCommand { Id = seed.CaseId });
-        Assert.Equal(1, probe.Count);
-        Assert.True(await CaseDeleted(organisation, seed.CaseId));
+        Assert.Equal(original.Note, (await ReadCase(organisation, seed.CaseId)).Note);
+
+        Assert.Equal(seed.CaseId, await Send(provider, NoteEdit(original, "confirmed note")));
+        var saved = await ReadCase(organisation, seed.CaseId);
+        Assert.Equal("confirmed note", saved.Note);
+        Assert.Equal(original.StartDate, saved.StartDate);
+        Assert.Equal(original.EndDate, saved.EndDate);
+        Assert.Equal(original.SocialWorkerId, saved.SocialWorkerId);
+        Assert.False(saved.Softdelete);
+        Assert.Equal(2, await Count<SocialCase>(organisation));
+        Assert.Equal(0, probe.Count);
     }
 
     [Fact]
@@ -1052,13 +1060,23 @@ public sealed class Issue76ActionWriteTests(PostgreSqlClientRuntimeDatabase data
         await transaction.CommitAsync();
     }
 
-    private async Task<bool> CaseDeleted(Guid organisation, int caseId)
+    private async Task<SocialCase> ReadCase(Guid organisation, int caseId)
     {
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()
             .UseNpgsql(database.AdministratorConnectionString).Options;
         await using var context = new ApplicationDbContext(options, TenantEnforcementTests.Scope(organisation));
-        return (await context.SocialCases.SingleAsync(x => x.Id == caseId)).Softdelete;
+        return await context.SocialCases.AsNoTracking().SingleAsync(x => x.Id == caseId);
     }
+
+    private static UpsertSupportCommand NoteEdit(SocialCase existing, string note) => new()
+    {
+        SupportId = existing.Id,
+        ClientId = existing.ClientId,
+        SocialWorkerId = existing.SocialWorkerId,
+        StartDate = existing.StartDate,
+        EndDate = existing.EndDate,
+        Note = note
+    };
 
     private static async Task SetTenant(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid organisation)
     {
