@@ -11,17 +11,29 @@ public sealed class TenantDatabase : IAsyncLifetime
 {
     private readonly PostgreSqlContainer postgres = CreatePostgreSqlFixture();
 
-    internal static PostgreSqlContainer CreatePostgreSqlFixture()
+    internal static PostgreSqlContainer CreatePostgreSqlFixture(string? pilotDatabase = null)
     {
         var builder = new PostgreSqlBuilder("postgres:17-alpine");
+        if (pilotDatabase is not null)
+        {
+            builder = builder.WithDatabase(pilotDatabase)
+                .WithLabel("zeka.client.utc-pilot", pilotDatabase);
+        }
         if (OperatingSystem.IsWindows())
         {
             // Each fixture disposes its own container. A private session avoids starting the shared port-publishing reaper.
             builder = builder
                 .WithLabel(DotNet.Testcontainers.Containers.ResourceReaper.ResourceReaperSessionLabel, Guid.NewGuid().ToString("D"))
-                .WithLabel("zeka.client.pg-fixture", "windows-loopback")
-                .WithCreateParameterModifier(parameters =>
-                    parameters.HostConfig.PortBindings["5432/tcp"].Single().HostIP = "127.0.0.1");
+                .WithLabel("zeka.client.pg-fixture", "windows-loopback");
+        }
+        if (OperatingSystem.IsWindows() || pilotDatabase is not null)
+        {
+            builder = builder.WithCreateParameterModifier(parameters =>
+            {
+                var bindings = parameters.HostConfig?.PortBindings
+                    ?? throw new InvalidOperationException("The private PostgreSQL fixture is missing its port binding.");
+                bindings["5432/tcp"].Single().HostIP = "127.0.0.1";
+            });
         }
 
         return builder.Build();

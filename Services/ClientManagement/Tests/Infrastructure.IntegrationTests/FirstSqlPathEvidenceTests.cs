@@ -357,26 +357,50 @@ public sealed class PostgreSqlClientRuntimeDatabase : IAsyncLifetime
     private const string MigratorPassword = "test-migrator-password";
     private const string RuntimePassword = "test-runtime-password";
     private const string RecoveryPassword = "test-recovery-password";
-    private readonly PostgreSqlContainer postgres = TenantDatabase.CreatePostgreSqlFixture();
+    private readonly PostgreSqlContainer postgres;
+
+    public PostgreSqlClientRuntimeDatabase() : this(null) { }
+
+    internal PostgreSqlClientRuntimeDatabase(string? pilotDatabase)
+    {
+        postgres = TenantDatabase.CreatePostgreSqlFixture(pilotDatabase);
+    }
+
     public string AdministratorConnectionString => postgres.GetConnectionString();
+    internal string MigratorConnectionString => Connection("zeka_client_migrator", MigratorPassword);
     public string RuntimeConnectionString => Connection("zeka_client_runtime", RuntimePassword);
     public string RecoveryConnectionString =>
         Connection("zeka_client_closure_recovery_test", RecoveryPassword);
 
-    public async Task InitializeAsync()
+    public Task InitializeAsync() => InitializeOwnedFixtureAsync(predecessor: false);
+
+    internal Task InitializeAssignmentConstraintWitnessAsync() => InitializeOwnedFixtureAsync(predecessor: true);
+
+    private async Task InitializeOwnedFixtureAsync(bool predecessor)
     {
         await postgres.StartAsync();
         await ExecuteAdministratorAsync(ReadBootstrapScript("bootstrap-client-roles.sql"));
         await ExecuteAdministratorAsync(
             $"ALTER ROLE zeka_client_migrator PASSWORD '{MigratorPassword}'; ALTER ROLE zeka_client_runtime PASSWORD '{RuntimePassword}';");
-        await using var deployment = Deployment(Connection("zeka_client_migrator", MigratorPassword));
+        await using var deployment = Deployment(MigratorConnectionString);
         await deployment.Database.OpenConnectionAsync();
         await deployment.Database.ExecuteSqlRawAsync("SET ROLE zeka_client_owner");
         await deployment.Database.ExecuteSqlRawAsync(
             "CREATE TABLE \"__OrganisationTenantMap\" (\"TenantName\" text PRIMARY KEY, \"OrganisationId\" uuid NOT NULL UNIQUE)");
-        await deployment.GetService<IMigrator>().MigrateAsync();
+        if (predecessor)
+        {
+            Assert.Empty(await deployment.Database.GetAppliedMigrationsAsync());
+            await deployment.GetService<IMigrator>().MigrateAsync(UtcAssignmentPilotConstraintReference.Migration);
+            Assert.Equal(UtcAssignmentPilotConstraintReference.History, await deployment.Database.GetAppliedMigrationsAsync());
+        }
+        else
+        {
+            await deployment.GetService<IMigrator>().MigrateAsync();
+        }
+
         await ExecuteAdministratorAsync(ReadBootstrapScript("bootstrap-client-roles.sql"));
-        await RlsSecurityManifestVerifier.VerifyAsync(deployment, typeof(ApplicationDbContext).Assembly);
+        if (!predecessor)
+            await RlsSecurityManifestVerifier.VerifyAsync(deployment, typeof(ApplicationDbContext).Assembly);
         await new RuntimeDatabaseIdentityValidator(RuntimeConnectionString, "zeka_client_runtime").StartAsync(default);
     }
 

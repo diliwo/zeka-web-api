@@ -27,7 +27,7 @@ public class ApplicationDbContext : TenantDbContext
     private static DbContextOptions WithAudit(DbContextOptions options) =>
         new DbContextOptionsBuilder(options).AddInterceptors(new EntityAuditInterceptor(), new AssignedWriteInterceptor()).Options;
 
-    public IQueryable<T> Visible<T>() where T : class
+    public virtual IQueryable<T> Visible<T>() where T : class
     {
         var query = Set<T>().AsQueryable();
         if (operation?.AssignedOnly != true) return query;
@@ -53,7 +53,7 @@ public class ApplicationDbContext : TenantDbContext
 
     private IQueryable<Client> AssignedClients() => AssignedClients(operation!.MembershipId);
 
-    public IQueryable<Client> AssignedClients(Guid membership)
+    public virtual IQueryable<Client> AssignedClients(Guid membership)
     {
         var active = SocialCases.Where(CurrentAssignment.ActiveOn(
             operation?.ActionLocalDay?.ToDateTime(TimeOnly.MinValue) ?? DateTime.Today));

@@ -9,9 +9,10 @@ namespace ClientManagement.Infrastructure.Persistence;
 
 internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext database,
     TenantTransactionExecutor transaction, TenantOperation operation, MyClientsSyntheticScope scope,
-    TimeProvider clock, ILogger<MyClientsAssignmentReads> logger) : IMyClientsAssignmentReads
+    TimeProvider clock, ILogger<MyClientsAssignmentReads> logger,
+    IUtcAssignmentPilotReadScope? utcPilot = null) : IMyClientsAssignmentReads
 {
-    public bool IsConfigured => scope.IsConfigured;
+    public bool IsConfigured => utcPilot is not null || scope.IsConfigured;
 
     public async Task<MyClientsPageDto> PageAsync(int offset, CancellationToken cancellationToken)
     {
@@ -58,6 +59,13 @@ internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext data
 
     private async Task<IQueryable<Client>> VisibleAsync(int? beneficiaryId, CancellationToken cancellationToken)
     {
+        if (utcPilot is not null)
+        {
+            await utcPilot.PrepareAsync(cancellationToken);
+            var assigned = database.AssignedClients(operation.MembershipId).AsNoTracking();
+            return beneficiaryId is { } pilotId ? assigned.Where(c => c.Id == pilotId) : assigned;
+        }
+
         // Only explicitly sealed fixture intervals have UTC wall-value provenance.
         var instant = DateTime.SpecifyKind(clock.GetUtcNow().UtcDateTime, DateTimeKind.Unspecified);
         var worker = await RequireFixtureAsync(cancellationToken);
