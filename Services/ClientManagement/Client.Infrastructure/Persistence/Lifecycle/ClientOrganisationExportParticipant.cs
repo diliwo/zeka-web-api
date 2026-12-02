@@ -94,7 +94,7 @@ public sealed class ClientOrganisationExportParticipant(
                 string? schema = null;
                 if (item.Content is not null)
                 {
-                    schema = "client-export-csv-v1";
+                    schema = item.SchemaVersion;
                     var receipt = await artifacts.WriteVerifiedAsync(command.Header.OrganisationId,
                         command.Header.OperationId, new ClientExportArtifactWrite(
                             ArtifactSet, $"{item.Category}.csv", item.Content), token);
@@ -195,15 +195,36 @@ public sealed class ClientOrganisationExportParticipant(
 
     private async Task<MaterializedCategory> Beneficiaries(Guid organisation, CancellationToken token)
         => await QueryCsv("beneficiaries",
-            ["id", "reference_number", "first_name", "last_name", "birth_date", "nationality", "soft_deleted"],
-            """SELECT "Id"::text, "ReferenceNumber", "FirstName", "LastName", to_char("BirthDate", 'YYYY-MM-DD'), "Nationality", CASE WHEN "Softdelete" THEN 'true' ELSE 'false' END FROM public."Clients" WHERE "OrganisationId" = @organisation_id ORDER BY "Id";""" ,
-            organisation, token);
+            [
+                "id", "first_name", "last_name", "birth_date", "nationality", "address_box",
+                "gender_identity", "pronouns", "email_addresses_json", "phone_numbers_json", "soft_deleted"
+            ],
+            """
+            SELECT "Id"::text, "FirstName", "LastName", to_char("BirthDate", 'YYYY-MM-DD'), "Nationality",
+                   "Address_Box", "GenderIdentity", "Pronouns", array_to_json("EmailAddresses")::text,
+                   array_to_json("PhoneNumbers")::text, CASE WHEN "Softdelete" THEN 'true' ELSE 'false' END
+            FROM public."Clients"
+            WHERE "OrganisationId" = @organisation_id
+            ORDER BY "Id";
+            """,
+            organisation, token, schemaVersion: "client-export-csv-v2");
 
     private async Task<MaterializedCategory> CaseHistories(Guid organisation, CancellationToken token)
         => await QueryCsv("case-histories",
-            ["id", "beneficiary_id", "staff_id", "start_date", "end_date", "closure_reason", "soft_deleted"],
-            """SELECT "SchoolRegistrationId"::text, "ClientId"::text, "SocialWorkerId"::text, to_char("StartDate", 'YYYY-MM-DD'), CASE WHEN "EndDate" IS NULL THEN NULL ELSE to_char("EndDate", 'YYYY-MM-DD') END, "ReasonOfClosure", CASE WHEN "Softdelete" THEN 'true' ELSE 'false' END FROM public."SocialCases" WHERE "OrganisationId" = @organisation_id ORDER BY "SchoolRegistrationId";""",
-            organisation, token);
+            [
+                "id", "beneficiary_id", "staff_id", "start_date", "end_date", "closure_reason",
+                "started_at_utc", "soft_deleted"
+            ],
+            """
+            SELECT "SchoolRegistrationId"::text, "ClientId"::text, "SocialWorkerId"::text,
+                   to_char("StartDate", 'YYYY-MM-DD'), to_char("EndDate", 'YYYY-MM-DD'), "ReasonOfClosure",
+                   to_char("StartedAtUtc" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                   CASE WHEN "Softdelete" THEN 'true' ELSE 'false' END
+            FROM public."SocialCases"
+            WHERE "OrganisationId" = @organisation_id
+            ORDER BY "SchoolRegistrationId";
+            """,
+            organisation, token, schemaVersion: "client-export-csv-v2");
 
     private async Task<MaterializedCategory> Assessments(Guid organisation, CancellationToken token)
         => await QueryCsv("structured-assessments",
@@ -288,12 +309,32 @@ public sealed class ClientOrganisationExportParticipant(
     private async Task<MaterializedCategory> Assignments(Guid organisation, DateTimeOffset snapshotAt,
         CancellationToken token)
         => await QueryCsv("beneficiary-assignments",
-            ["case_id", "beneficiary_id", "staff_id", "start_date", "end_date", "active_at_snapshot", "soft_deleted"],
-            """SELECT "SchoolRegistrationId"::text, "ClientId"::text, "SocialWorkerId"::text, to_char("StartDate", 'YYYY-MM-DD'), CASE WHEN "EndDate" IS NULL THEN NULL ELSE to_char("EndDate", 'YYYY-MM-DD') END, CASE WHEN NOT "Softdelete" AND "StartDate"::date <= @snapshot_at AND ("EndDate" IS NULL OR "EndDate"::date > @snapshot_at) THEN 'true' ELSE 'false' END, CASE WHEN "Softdelete" THEN 'true' ELSE 'false' END FROM public."SocialCases" WHERE "OrganisationId" = @organisation_id ORDER BY "SchoolRegistrationId";""",
-            organisation, token, snapshotAt.UtcDateTime.Date);
+            [
+                "case_id", "beneficiary_id", "staff_id", "start_date", "end_date",
+                "started_at_utc", "active_at_snapshot", "soft_deleted"
+            ],
+            """
+            SELECT "SchoolRegistrationId"::text, "ClientId"::text, "SocialWorkerId"::text,
+                   to_char("StartDate", 'YYYY-MM-DD'), to_char("EndDate", 'YYYY-MM-DD'),
+                   to_char("StartedAtUtc" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                   CASE WHEN NOT "Softdelete" AND
+                       CASE WHEN "StartedAtUtc" IS NOT NULL
+                            THEN "StartedAtUtc" <= @snapshot_at AND "EndDate" IS NULL
+                            ELSE "StartDate"::date <= (@snapshot_at AT TIME ZONE 'UTC')::date
+                                 AND ("EndDate" IS NULL OR "EndDate"::date > (@snapshot_at AT TIME ZONE 'UTC')::date)
+                       END
+                       THEN 'true' ELSE 'false'
+                   END,
+                   CASE WHEN "Softdelete" THEN 'true' ELSE 'false' END
+            FROM public."SocialCases"
+            WHERE "OrganisationId" = @organisation_id
+            ORDER BY "SchoolRegistrationId";
+            """,
+            organisation, token, snapshotAt.UtcDateTime, schemaVersion: "client-export-csv-v2");
 
     private async Task<MaterializedCategory> QueryCsv(string category, string[] headers, string sql,
-        Guid organisation, CancellationToken token, DateTime? snapshotAt = null)
+        Guid organisation, CancellationToken token, DateTime? snapshotAt = null,
+        string schemaVersion = "client-export-csv-v1")
     {
         var transaction = database.Database.CurrentTransaction?.GetDbTransaction()
             ?? throw new InvalidOperationException("organisation_export_transaction_missing");
@@ -322,19 +363,13 @@ public sealed class ClientOrganisationExportParticipant(
             if (StringComparer.Ordinal.Equals(row[^1], "true")) softDeleted++;
             rows.Add(row);
         }
-        return Csv(category, headers, rows, softDeleted);
-    }
-    private static MaterializedCategory Csv(string category, string[] headers,
-        IEnumerable<IReadOnlyList<string?>> rows, long softDeleted)
-    {
-        var values = rows.ToArray();
-        var bytes = ClientExportCanonical.Csv(headers, values);
-        return new(category, values.Length == 0 ? ExportCategoryDispositionV1.Empty : ExportCategoryDispositionV1.Included,
-            values.Length, softDeleted, bytes, null);
+        var bytes = ClientExportCanonical.Csv(headers, rows);
+        return new(category, rows.Count == 0 ? ExportCategoryDispositionV1.Empty : ExportCategoryDispositionV1.Included,
+            rows.Count, softDeleted, bytes, schemaVersion, null);
     }
 
     private static MaterializedCategory Absent(string category, ExportCategoryDispositionV1 disposition,
-        string reason) => new(category, disposition, 0, 0, null, reason);
+        string reason) => new(category, disposition, 0, 0, null, null, reason);
 
     private async Task<T?> Replay<T>(LifecycleMessageHeaderV1 header, string requestHash, CancellationToken token)
         where T : class
@@ -450,5 +485,5 @@ public sealed class ClientOrganisationExportParticipant(
     }
 
     private sealed record MaterializedCategory(string Category, ExportCategoryDispositionV1 Disposition,
-        long RecordCount, long SoftDeletedCount, byte[]? Content, string? ReasonCode);
+        long RecordCount, long SoftDeletedCount, byte[]? Content, string? SchemaVersion, string? ReasonCode);
 }

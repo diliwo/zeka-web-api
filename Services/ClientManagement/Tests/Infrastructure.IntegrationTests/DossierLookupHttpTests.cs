@@ -51,9 +51,9 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
         Assert.Equal(id, json.RootElement.GetProperty("clientId").GetInt32());
         Assert.Equal("Synthetic", json.RootElement.GetProperty("firstName").GetString());
         Assert.Equal("Test street", json.RootElement.GetProperty("address").GetProperty("street").GetString());
-        // Snapshot of the existing successful wire shape, including unchanged legacy fields.
-        var expected = new[] { "clientId", "referenceNumber", "civilStatus", "firstName", "lastName",
-            "gender", "birthDate", "placeOfBirth", "nationality", "niss", "email", "phone", "mobilePhone",
+        // The existing dossier shape retains its supported fields and omits the two retired identifiers.
+        var expected = new[] { "clientId", "civilStatus", "firstName", "lastName",
+            "gender", "birthDate", "placeOfBirth", "nationality", "email", "phone", "mobilePhone",
             "supportStaffMemberName", "supportStaffMemberService", "supportStartDate", "supportEndDate",
             "nativeLanguage", "contactLanguage", "address", "age", "socialWorkerName", "supports",
             "lastTrainingName", "lastTrainingNote", "lastTrainingResult", "lastTrainingStartDate",

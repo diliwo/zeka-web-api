@@ -17,8 +17,11 @@ public sealed class GetSocialWorkerQuery : IRequest<SocialWorkerResult>
         {
             var staff = repository.StaffMember.Get(request.SocialWorkerId)
                 ?? throw new NotFoundException("Staff member");
-            var team = repository.Team.Get(staff.TeamId) ?? throw new NotFoundException("Team");
-            return Task.FromResult(new SocialWorkerResult(staff.Id, staff.FirstName, staff.LastName, staff.UserName, team.Name, team.Acronym));
+            var team = staff.TeamId is { } teamId
+                ? repository.Team.Get(teamId) ?? throw new NotFoundException("Team")
+                : null;
+            return Task.FromResult(new SocialWorkerResult(staff.Id, staff.FirstName, staff.LastName, staff.UserName,
+                team?.Name ?? string.Empty, team?.Acronym ?? string.Empty));
         }
     }
 }

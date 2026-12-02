@@ -1,3 +1,4 @@
+using ClientManagement.Application.BeneficiaryCreation;
 using ClientManagement.Core.Common;
 using ClientManagement.Core.Entities;
 using ClientManagement.Core.Lifecycle;
@@ -11,9 +12,14 @@ namespace ClientManagement.Infrastructure.Persistence;
 public class ApplicationDbContext : TenantDbContext
 {
     private readonly ClientManagement.Application.Common.Authorization.TenantOperation? operation;
+    private TimeProvider clock = TimeProvider.System;
+    private InitialBeneficiaryWrite? initialBeneficiaryWrite;
     public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options, ITenantContextAccessor tenant,
-        ClientManagement.Application.Common.Authorization.TenantOperation operation) : this(options, tenant)
-        => this.operation = operation;
+        ClientManagement.Application.Common.Authorization.TenantOperation operation, TimeProvider? clock = null) : this(options, tenant)
+    {
+        this.operation = operation;
+        this.clock = clock ?? TimeProvider.System;
+    }
     public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options, ITenantContextAccessor tenant)
         : base(WithAudit(options), tenant) { }
 
@@ -55,7 +61,7 @@ public class ApplicationDbContext : TenantDbContext
 
     public IQueryable<Client> AssignedClients(Guid membership)
     {
-        var active = SocialCases.Where(CurrentAssignment.ActiveOn(
+        var active = SocialCases.Where(CurrentAssignment.ActiveAt(clock.GetUtcNow().UtcDateTime,
             operation?.ActionLocalDay?.ToDateTime(TimeOnly.MinValue) ?? DateTime.Today));
         return Clients.Where(c => !c.Softdelete
             && membership != Guid.Empty
@@ -67,6 +73,12 @@ public class ApplicationDbContext : TenantDbContext
 
     internal void ValidateAssignedWrites()
     {
+        if (initialBeneficiaryWrite is { } initial)
+        {
+            ValidateInitialBeneficiaryWrite(initial);
+            return;
+        }
+
         if (operation?.AssignedOnly != true) return;
         foreach (var entry in ChangeTracker.Entries<TenantOwnedEntity>()
             .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted))
@@ -114,6 +126,60 @@ public class ApplicationDbContext : TenantDbContext
         }
     }
 
+    internal async Task SaveInitialBeneficiaryAsync(Client client, SocialCase assignment, IdempotencyReceipt receipt,
+        CreateBeneficiaryV1 input, CancellationToken cancellationToken)
+    {
+        if (initialBeneficiaryWrite is not null || ChangeTracker.HasChanges() || Database.CurrentTransaction is null)
+            Deny();
+
+        try
+        {
+            initialBeneficiaryWrite = new(client, assignment, receipt);
+            AddRange(client, assignment, receipt);
+            var entry = Entry(client);
+            entry.Property("AddressStreet").CurrentValue = input.Street;
+            entry.Property("AddressNumber").CurrentValue = input.Number;
+            entry.Property("AddressPostalCode").CurrentValue = input.Zip;
+            entry.Property("AddressCity").CurrentValue = input.City;
+            entry.Property("AddressCountry").CurrentValue = input.Country;
+            await SaveChangesAsync(cancellationToken);
+        }
+        finally
+        {
+            initialBeneficiaryWrite = null;
+        }
+    }
+
+    private void ValidateInitialBeneficiaryWrite(InitialBeneficiaryWrite initial)
+    {
+        var mustAdd = ChangeTracker.Entries().Where(e => e.State is EntityState.Added
+            or EntityState.Modified or EntityState.Deleted).ToArray();
+        if (operation is null || operation.Permission != "Clients.Create" || operation.MembershipId == Guid.Empty
+            || Database.CurrentTransaction is null
+            || mustAdd.Length != 3 || mustAdd.Any(e => e.State != EntityState.Added)
+            || !mustAdd.Any(e => ReferenceEquals(e.Entity, initial.Client))
+            || !mustAdd.Any(e => ReferenceEquals(e.Entity, initial.Assignment))
+            || !mustAdd.Any(e => ReferenceEquals(e.Entity, initial.Receipt)))
+            Deny();
+
+        var (client, assignment, receipt) = initial;
+        var organisation = operation!.OrganisationId;
+        if (client.OrganisationId != organisation || assignment.OrganisationId != organisation
+            || receipt.OrganisationId != organisation || client.CreatorMembershipId != operation.MembershipId
+            || !Guid.TryParseExact(operation.SubjectId, "D", out var subject) || client.CreatorSubjectId != subject
+            || receipt.ActorMembershipId != operation.MembershipId || receipt.Operation != BeneficiaryCreationStore.Operation
+            || client.Softdelete || assignment.Softdelete || receipt.Softdelete || receipt.ResultVersion != 1
+            || receipt.InteractionId.HasValue || receipt.FollowUpActionId.HasValue || receipt.ActionChangeId.HasValue
+            || !ReferenceEquals(assignment.Client, client) || !ReferenceEquals(receipt.Client, client)
+            || client.CreatedAtUtc is not { } instant || assignment.StartedAtUtc != instant || assignment.EndDate.HasValue
+            || !SocialWorkers.Any(w => w.Id == assignment.SocialWorkerId && w.OrganisationId == organisation
+                && w.OrganisationMembershipId == operation.MembershipId && !w.Softdelete
+                && w.ProjectionVersion > 0 && w.LastProjectionEventId != Guid.Empty))
+            Deny();
+    }
+
+    private sealed record InitialBeneficiaryWrite(Client Client, SocialCase Assignment, IdempotencyReceipt Receipt);
+
     private static void Deny() => throw new ClientManagement.Application.Common.Authorization.TenantAccessException(
         ClientManagement.Application.Common.Authorization.AccessFailure.Denied);
 
@@ -158,7 +224,10 @@ public class ApplicationDbContext : TenantDbContext
         foreach (var property in builder.Model.GetEntityTypes().SelectMany(type => type.GetProperties())
             .Where(property => property.ClrType == typeof(DateTime) || property.ClrType == typeof(DateTime?)))
         {
-            if (property.GetColumnType() != "date")
+            var canonicalBeneficiaryInstant =
+                (property.DeclaringType.ClrType == typeof(Client) && property.Name == nameof(Client.CreatedAtUtc))
+                || (property.DeclaringType.ClrType == typeof(SocialCase) && property.Name == nameof(SocialCase.StartedAtUtc));
+            if (property.GetColumnType() != "date" && !canonicalBeneficiaryInstant)
             {
                 property.SetColumnType("timestamp without time zone");
                 var audit = property.Name is nameof(Entity.Created) or nameof(Entity.LastModified)

@@ -59,6 +59,7 @@ public static class DependencyInjection
         services.AddScoped<AuthManager.Application.Lifecycle.ILifecycleAdmissionStore, Persistence.Lifecycle.LifecycleAdmissionStore>();
         services.AddScoped<AuthManager.Application.Lifecycle.ILifecycleRegistryReader, Persistence.Lifecycle.LifecycleRegistryReader>();
         services.AddScoped<AuthManager.Application.Authorization.IActiveOrganisationMembership, ActiveOrganisationMembership>();
+        services.AddScoped<AuthManager.Application.Authorization.ICaseWorkerMembershipDirectory, ActiveOrganisationMembership>();
         services.AddScoped<AuthManager.Application.Authorization.IMembershipPermissionGrantStore, MembershipPermissionGrantStore>();
         services.TryAddSingleton<IReviewedExportCategoryInventory, ReviewedExportCategoryInventoryV1>();
         services.TryAddSingleton<IExportPackageAssembler, DeterministicExportPackageAssembler>();

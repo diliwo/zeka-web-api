@@ -1,6 +1,7 @@
-﻿using ClientManagement.Core.Entities;
+using ClientManagement.Core.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using Microsoft.EntityFrameworkCore.Metadata;
 
 namespace ClientManagement.Infrastructure.Persistence.Configurations
 {
@@ -10,6 +11,8 @@ namespace ClientManagement.Infrastructure.Persistence.Configurations
         {
             builder
                 .Property(r => r.Id).HasColumnName("SchoolRegistrationId");
+            builder.Property(r => r.StartedAtUtc).HasColumnType("timestamp with time zone")
+                .Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
             builder
                 .HasOne(s => s.Client)
                 .WithMany(r => r.SocialCases)

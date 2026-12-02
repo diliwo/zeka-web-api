@@ -11,6 +11,7 @@ public interface IMyClientsAssignmentReads
     Task<MyClientsPageDto> PageAsync(int offset, CancellationToken cancellationToken);
     Task<MyClientContactsDto?> ContactsAsync(int beneficiaryId, CancellationToken cancellationToken);
     Task<BeneficiaryIdentityDto?> IdentityAsync(int beneficiaryId, CancellationToken cancellationToken);
+    Task<MyClientCaseHistoryDto?> CaseHistoryAsync(int beneficiaryId, CancellationToken cancellationToken);
 }
 
 public interface IMyClientsReadSnapshot
@@ -24,9 +25,13 @@ public sealed record GetMyClientsPageQuery(int Page) : IRequest<MyClientsPageDto
 [RequiresTenantPermission("Clients.ViewAll", "Clients.ViewAssigned")]
 public sealed record GetMyClientContactsQuery(int BeneficiaryId) : IRequest<MyClientContactsDto?>;
 
+[RequiresTenantPermission("Clients.ViewAll", "Clients.ViewAssigned")]
+public sealed record GetMyClientCaseHistoryQuery(int BeneficiaryId) : IRequest<MyClientCaseHistoryDto?>;
+
 public sealed class MyClientsQueryHandler(IMyClientsAssignmentReads reads)
     : IRequestHandler<GetMyClientsPageQuery, MyClientsPageDto>,
-      IRequestHandler<GetMyClientContactsQuery, MyClientContactsDto?>
+      IRequestHandler<GetMyClientContactsQuery, MyClientContactsDto?>,
+      IRequestHandler<GetMyClientCaseHistoryQuery, MyClientCaseHistoryDto?>
 {
     public Task<MyClientsPageDto> Handle(GetMyClientsPageQuery request, CancellationToken cancellationToken)
     {
@@ -37,4 +42,7 @@ public sealed class MyClientsQueryHandler(IMyClientsAssignmentReads reads)
 
     public Task<MyClientContactsDto?> Handle(GetMyClientContactsQuery request, CancellationToken cancellationToken) =>
         reads.ContactsAsync(request.BeneficiaryId, cancellationToken);
+
+    public Task<MyClientCaseHistoryDto?> Handle(GetMyClientCaseHistoryQuery request,
+        CancellationToken cancellationToken) => reads.CaseHistoryAsync(request.BeneficiaryId, cancellationToken);
 }

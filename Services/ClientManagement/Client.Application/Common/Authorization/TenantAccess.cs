@@ -10,6 +10,9 @@ public enum TenantAccessOutcome { Authorized, Unauthenticated, Denied, Unavailab
 public sealed record AuthorizedTenantMembership(Guid OrganisationId, Guid OrganisationMembershipId,
     IReadOnlyCollection<string> EffectivePermissionCodes, string DecisionVersion, DateTimeOffset ObservedAtUtc);
 
+public sealed record BeneficiaryCreationActor(
+    Guid OrganisationId, Guid MembershipId, Guid SubjectId, bool CanViewAll, DateTimeOffset ObservedAtUtc);
+
 public sealed record TenantAccessDecision(TenantAccessOutcome Outcome, AuthorizedTenantMembership? Membership = null, string? Reason = null);
 
 public interface ICurrentTenantAccess
@@ -62,8 +65,22 @@ public sealed class TenantOperation(ICurrentTenantAccess access, IOperationIdent
         AuthorizeCoreAsync("Clients.ViewAll", "Clients.ViewAssigned", "Clients.EditAll",
             "Clients.EditAssigned", cancellationToken);
 
-    private async Task AuthorizeCoreAsync(string allPermission, string? assignedPermission,
-        string? secondAllPermission, string? secondAssignedPermission, CancellationToken cancellationToken)
+    public async Task<BeneficiaryCreationActor> AuthorizeBeneficiaryCreationAsync(bool requireCreate,
+        CancellationToken cancellationToken)
+    {
+        var grant = requireCreate
+            ? await AuthorizeCoreAsync("Clients.Create", null, null, null, cancellationToken, requireClientView: true)
+            : await AuthorizeCoreAsync("Clients.ViewAll", "Clients.ViewAssigned", null, null, cancellationToken);
+        if (!Guid.TryParse(SubjectId, out var subjectId) || subjectId == Guid.Empty)
+            throw new TenantAccessException(AccessFailure.Unavailable, TenantAccessDiagnostics.ResponseMalformed);
+
+        return new BeneficiaryCreationActor(grant.OrganisationId, grant.OrganisationMembershipId, subjectId,
+            grant.EffectivePermissionCodes.Contains("Clients.ViewAll", StringComparer.Ordinal), grant.ObservedAtUtc);
+    }
+
+    private async Task<AuthorizedTenantMembership> AuthorizeCoreAsync(string allPermission, string? assignedPermission,
+        string? secondAllPermission, string? secondAssignedPermission, CancellationToken cancellationToken,
+        bool requireClientView = false)
     {
         // A refused re-entry must not expose capabilities from an earlier decision.
         CanEditAll = false;
@@ -106,17 +123,20 @@ public sealed class TenantOperation(ICurrentTenantAccess access, IOperationIdent
             || string.IsNullOrWhiteSpace(grant.DecisionVersion) || grant.ObservedAtUtc == default || grant.ObservedAtUtc.Offset != TimeSpan.Zero)
             throw new TenantAccessException(AccessFailure.Unavailable, TenantAccessDiagnostics.ResponseMalformed);
         var permissions = TenantAccessDiagnostics.RecognizedPermissions(grant.EffectivePermissionCodes).ToFrozenSet(StringComparer.Ordinal);
+        if (requireClientView && !permissions.Contains("Clients.ViewAll") && !permissions.Contains("Clients.ViewAssigned"))
+            throw new TenantAccessException(AccessFailure.Denied);
         var all = permissions.Contains(allPermission)
             || secondAllPermission is not null && permissions.Contains(secondAllPermission);
         if (!all && (assignedPermission is null || !permissions.Contains(assignedPermission))
             && (secondAssignedPermission is null || !permissions.Contains(secondAssignedPermission)))
             throw new TenantAccessException(AccessFailure.Denied);
 
+        var restrictToAssigned = requireClientView ? !permissions.Contains("Clients.ViewAll") : !all;
         if (established)
         {
             // A scope is one operation. Re-entry must not change either identity or resource permissions.
             if (context.Current.OrganisationId.Value != grant.OrganisationId || context.Current.SubjectId != identity.SubjectId
-                || MembershipId != grant.OrganisationMembershipId || Permission != allPermission || AssignedOnly != !all)
+                || MembershipId != grant.OrganisationMembershipId || Permission != allPermission || AssignedOnly != restrictToAssigned)
             {
                 TenantAccessDiagnostics.Integrity("contradictory_response", logger);
                 throw new TenantAccessException(AccessFailure.Unavailable, TenantAccessDiagnostics.IntegrityMismatch);
@@ -127,13 +147,14 @@ public sealed class TenantOperation(ICurrentTenantAccess access, IOperationIdent
             initializer.Establish(new TenantContext(new TenantId(grant.OrganisationId), identity.SubjectId));
             MembershipId = grant.OrganisationMembershipId;
             Permission = allPermission;
-            AssignedOnly = !all;
+            AssignedOnly = restrictToAssigned;
 
 
             established = true;
         }
         CanEditAll = permissions.Contains("Clients.EditAll");
         CanEditAssigned = permissions.Contains("Clients.EditAssigned");
+        return grant;
     }
 }
 

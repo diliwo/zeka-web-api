@@ -52,6 +52,20 @@ public sealed class BeneficiariesController : ApiControllerBase
         return contacts is null ? NotFound() : Ok(contacts);
     }
 
+    [HttpGet("/api/v1/beneficiaries/{beneficiaryId}/case-history")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    [TenantRequestPolicy(typeof(GetMyClientCaseHistoryQuery))]
+    [ProducesResponseType(typeof(MyClientCaseHistoryDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<MyClientCaseHistoryDto>> GetCaseHistory(
+        [FromRoute] string beneficiaryId, CancellationToken cancellationToken)
+    {
+        if (Request.QueryString.HasValue || !TryGetPositiveId(beneficiaryId, out var id))
+            return NotFound();
+        var history = await Mediator.Send(new GetMyClientCaseHistoryQuery(id), cancellationToken);
+        return history is null ? NotFound() : Ok(history);
+    }
+
     private static bool TryGetPositiveId(string input, out int id) =>
         int.TryParse(input, NumberStyles.None, CultureInfo.InvariantCulture, out id) && id > 0
             && string.Equals(input, id.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);

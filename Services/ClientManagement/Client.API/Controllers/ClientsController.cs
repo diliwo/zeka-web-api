@@ -1,5 +1,5 @@
 using System.Reflection;
-using ClientManagement.Application.Clients.Commands.AddClient;
+using ClientManagement.Application.BeneficiaryCreation;
 using ClientManagement.API.Filters;
 using System.ComponentModel.DataAnnotations;
 using ClientManagement.Application.Clients.Commands.UpdateNativeLanguage;
@@ -49,19 +49,68 @@ namespace ClientManagement.API.Controllers
         }
 
         [HttpPost]
-        [ProducesResponseType(StatusCodes.Status204NoContent)]
+        [BeneficiaryCreationEndpoint]
+        [Consumes("application/json")]
+        [RequestSizeLimit(BeneficiaryCreationRequest.MaximumBodyBytes)]
+        [ProducesResponseType(typeof(BeneficiaryCreatedV1), StatusCodes.Status201Created)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
-        [ProducesDefaultResponseType]
-        [ClientManagement.API.Services.TenantRequestPolicy(typeof(AddClientCommand))]
-        public async Task<ActionResult> Add(AddClientCommand command)
+        [ProducesResponseType(StatusCodes.Status409Conflict)]
+        [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+        public async Task<ActionResult<BeneficiaryCreatedV1>> CreateBeneficiary(
+            [FromServices] BeneficiaryCreationService creation, [FromServices] TimeProvider clock,
+            CancellationToken cancellationToken)
         {
-            if (!ModelState.IsValid || command is null)
+            if (!BeneficiaryCreationRequest.TryReadKey(Request.Headers, out var key))
                 return BadRequest();
+            var today = DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime);
+            var input = await BeneficiaryCreationRequest.ParseAsync(Request.Body, today, cancellationToken);
+            if (input is null) return BadRequest();
 
-            var vm = await Mediator.Send(command);
-
-            return Ok(vm);
+            try
+            {
+                var clientId = await creation.CreateAsync(input, key, cancellationToken);
+                return StatusCode(StatusCodes.Status201Created, new BeneficiaryCreatedV1(clientId));
+            }
+            catch (BeneficiaryCreationConflictException)
+            {
+                return Conflict(new { code = BeneficiaryCreationConflictException.Code });
+            }
+            catch (BeneficiaryCreationWorkerUnavailableException)
+            {
+                return Conflict(new { code = BeneficiaryCreationWorkerUnavailableException.Code });
+            }
+            catch (BeneficiaryCreationOutcomeUnconfirmedException)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable,
+                    new { code = BeneficiaryCreationOutcomeUnconfirmedException.Code });
+            }
         }
+
+        [HttpGet("creation-eligibility")]
+        [BeneficiaryCreationEndpoint]
+        [ProducesResponseType(typeof(BeneficiaryCreationEligibility), StatusCodes.Status200OK)]
+        public async Task<ActionResult<BeneficiaryCreationEligibility>> GetCreationEligibility(
+            [FromServices] BeneficiaryCreationService creation, CancellationToken cancellationToken)
+        {
+            if (HasRequestBody()) return BadRequest();
+            return Ok(await creation.EligibilityAsync(cancellationToken));
+        }
+
+        [HttpGet("creation-receipt")]
+        [BeneficiaryCreationEndpoint]
+        [ProducesResponseType(typeof(BeneficiaryCreatedV1), StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public async Task<ActionResult<BeneficiaryCreatedV1>> GetCreationReceipt(
+            [FromServices] BeneficiaryCreationService creation, CancellationToken cancellationToken)
+        {
+            if (HasRequestBody() || !BeneficiaryCreationRequest.TryReadKey(Request.Headers, out var key))
+                return BadRequest();
+            var clientId = await creation.ReadReceiptAsync(key, cancellationToken);
+            return clientId is { } saved ? Ok(new BeneficiaryCreatedV1(saved)) : NotFound();
+        }
+
+        private bool HasRequestBody() =>
+            Request.ContentLength > 0 || Request.Headers.ContainsKey("Transfer-Encoding");
 
         [HttpPatch("native-language")]
         [ProducesResponseType(StatusCodes.Status200OK)]

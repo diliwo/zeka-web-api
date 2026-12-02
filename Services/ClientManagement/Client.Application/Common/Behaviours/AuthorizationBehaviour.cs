@@ -102,7 +102,7 @@ public sealed class AuthorizationBehaviour<TRequest, TResponse>(TenantOperation 
         var ordinaryMutation = ClientRequestActivityClassifier.Classify(typeof(TRequest))
             == ClientRequestActivity.OrdinaryOrganisationMutation;
         TResponse result;
-        if (request is GetMyClientsPageQuery or GetMyClientContactsQuery
+        if (request is GetMyClientsPageQuery or GetMyClientContactsQuery or GetMyClientCaseHistoryQuery
             || request is GetBeneficiaryIdentityQuery && myClients?.IsConfigured == true)
         {
             result = await (myClientsSnapshot ?? throw new TenantAccessException(AccessFailure.Unavailable))

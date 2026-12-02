@@ -26,6 +26,7 @@ namespace ClientManagement.Application
             services.AddTransient<IDocumentGeneratorService, DocumentGeneratorService>();
             services.AddScoped<ClientManagement.Application.Common.Authorization.TenantOperation>();
             services.AddScoped<ClientManagement.Application.Common.Authorization.PostCommitNotifications>();
+            services.AddScoped<ClientManagement.Application.BeneficiaryCreation.BeneficiaryCreationService>();
             services.AddValidatorsFromAssembly(Assembly.GetExecutingAssembly());
             services.AddMediatR(cfg => {
                 cfg.RegisterServicesFromAssembly(Assembly.GetExecutingAssembly());

@@ -57,13 +57,15 @@ namespace Zeka.Gateway
         private const string MyClientsPath = BeneficiariesPath + "my-clients/";
         private const string MyClientsPagesPath = MyClientsPath + "pages/";
         private const string ContactsSuffix = "/contacts";
+        private const string CaseHistorySuffix = "/case-history";
         private const string OrganisationHeader = "X-Organisation-Id";
         private static readonly (string Key, string Method, string Path)[] ClientRoutes =
         [
             ("POST", "POST", BeneficiariesPath + "lookup"),
             ("GET", "GET", BeneficiariesPath + "{beneficiaryId}" + IdentitySuffix),
             ("MyClientsPage", "GET", MyClientsPagesPath + "{page}"),
-            ("MyClientContacts", "GET", MyClientsPath + "{beneficiaryId}" + ContactsSuffix)
+            ("MyClientContacts", "GET", MyClientsPath + "{beneficiaryId}" + ContactsSuffix),
+            ("BeneficiaryCaseHistory", "GET", BeneficiariesPath + "{beneficiaryId}" + CaseHistorySuffix)
         ];
         private static readonly (string Method, string Path)[] Routes =
         [
@@ -275,6 +277,7 @@ namespace Zeka.Gateway
             "/api/v1/tenant-access/{organisationId}" => GuidSegment(path, "/api/v1/tenant-access/", ""),
             "/api/v1/browser-organisations/{organisationId}/access" => GuidSegment(path, "/api/v1/browser-organisations/", "/access"),
             BeneficiariesPath + "{beneficiaryId}" + IdentitySuffix => PositiveIntegerSegment(path, BeneficiariesPath, IdentitySuffix),
+            BeneficiariesPath + "{beneficiaryId}" + CaseHistorySuffix => PositiveIntegerSegment(path, BeneficiariesPath, CaseHistorySuffix),
             MyClientsPagesPath + "{page}" => PositiveIntegerSegment(path, MyClientsPagesPath, ""),
             MyClientsPath + "{beneficiaryId}" + ContactsSuffix => PositiveIntegerSegment(path, MyClientsPath, ContactsSuffix),
             _ => template == path

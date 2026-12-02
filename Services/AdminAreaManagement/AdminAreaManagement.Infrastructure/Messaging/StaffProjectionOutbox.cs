@@ -41,15 +41,18 @@ public sealed class StaffProjectionOutbox(ApplicationDbContext database, ITenant
     private static readonly Meter Metrics = new(DiagnosticsName);
     private static readonly Counter<long> Publications = Metrics.CreateCounter<long>("staff_outbox.publications");
     private static readonly Histogram<double> PendingAge = Metrics.CreateHistogram<double>("staff_outbox.pending_age", "s");
-    public void Stage(StaffMember staff, Team team)
+    public void Stage(StaffMember staff, Team? team)
     {
         var organisation = tenant.Current.OrganisationId.Value;
         if (!StaffProjectionRetryWorker.Organisations(configuration).Contains(organisation))
             throw new InvalidOperationException("Staff changes require configured autonomous outbox retry coverage for this organisation.");
-        if (staff.OrganisationMembershipId == Guid.Empty || team.OrganisationId != organisation)
+        if (staff.OrganisationMembershipId == Guid.Empty
+            || (team is null ? staff.TeamId.HasValue : team.OrganisationId != organisation))
             throw new TenantContextException(TenantFailure.Conflict);
+        // Keep the existing wire shape. An absent Team has no ID and no display labels.
         var message = new StaffProjectionChangedV1(organisation, staff.OrganisationMembershipId,
-            staff.ProjectionVersion, !staff.Softdelete, staff.FirstName, staff.LastName, staff.UserName, team.Name, team.Acronym);
+            staff.ProjectionVersion, !staff.Softdelete, staff.FirstName, staff.LastName, staff.UserName,
+            team?.Name ?? string.Empty, team?.Acronym ?? string.Empty);
         var row = new StaffProjectionMessage { EventId = message.Id, Payload = JsonSerializer.Serialize(message) };
         row.AssignToOrganisation(organisation);
         database.Add(row); // Committed atomically by the use case together with the staff change.
