@@ -38,11 +38,23 @@ internal sealed class UtcAssignmentPilotDatabase : IAsyncDisposable
         "StartUtcProvenance:smallint"
     ];
 
-    private readonly string name = "zeka_utc_pilot_" + Guid.NewGuid().ToString("N");
+    private readonly string name;
     private readonly PostgreSqlClientRuntimeDatabase fixture;
+    private readonly bool predecessor;
+    private UtcAssignmentPilotConstraintReference.CatalogEntry[]? guardedReference;
     private uint oid;
 
-    public UtcAssignmentPilotDatabase() => fixture = new(name);
+    public UtcAssignmentPilotDatabase() : this(predecessor: false) { }
+
+    private UtcAssignmentPilotDatabase(bool predecessor)
+    {
+        this.predecessor = predecessor;
+        var prefix = predecessor ? "zeka_utc_pilot_witness_" : "zeka_utc_pilot_";
+        name = prefix + Guid.NewGuid().ToString("N");
+        fixture = new(name);
+    }
+
+    internal static UtcAssignmentPilotDatabase CreateConstraintWitness() => new(predecessor: true);
 
     internal string RuntimeConnectionString => BindLoopback(fixture.RuntimeConnectionString);
     internal string MigratorConnectionString => BindLoopback(fixture.MigratorConnectionString);
@@ -50,6 +62,8 @@ internal sealed class UtcAssignmentPilotDatabase : IAsyncDisposable
 
     internal UtcAssignmentPilotScope BindClient(int clientId)
     {
+        if (predecessor)
+            throw new InvalidOperationException("The predecessor assignment fixture supports restricted SQL only.");
         if (oid == 0) throw new InvalidOperationException("The UTC pilot database has not been admitted.");
         var runtime = new NpgsqlConnectionStringBuilder(RuntimeConnectionString);
         return new(runtime.Host!, runtime.Port, name, oid, Organisation, clientId);
@@ -57,16 +71,45 @@ internal sealed class UtcAssignmentPilotDatabase : IAsyncDisposable
 
     internal async Task InitializeAsync()
     {
-        await fixture.InitializeAsync();
+        await InitializeCoreAsync(captureBeforeAlter: false);
+    }
+
+    private async Task<UtcAssignmentPilotConstraintReference.CatalogEntry[]?> InitializeCoreAsync(bool captureBeforeAlter)
+    {
+        UtcAssignmentPilotConstraintReference.CatalogEntry[]? expectedBeforeAlter = null;
+        if (predecessor)
+        {
+            await using (var full = new UtcAssignmentPilotDatabase())
+            {
+                expectedBeforeAlter = Assert.IsType<UtcAssignmentPilotConstraintReference.CatalogEntry[]>(
+                    await full.InitializeCoreAsync(captureBeforeAlter: true));
+                await UtcAssignmentPilotIntegritySchema.InstallAsync(full);
+                guardedReference = await UtcAssignmentPilotConstraintReference.CaptureAsync(full, predecessor: false);
+            }
+            await fixture.InitializeAssignmentConstraintWitnessAsync();
+        }
+        else
+        {
+            await fixture.InitializeAsync();
+        }
+
+        UtcAssignmentPilotConstraintReference.CatalogEntry[]? beforeAlter = null;
         string[] history;
         await using (var migrator = new NpgsqlConnection(BindLoopback(fixture.MigratorConnectionString)))
         {
             await migrator.OpenAsync();
             var databaseOid = await VerifyIdentityAsync(migrator, "zeka_client_migrator");
             history = await MigrationHistoryAsync(migrator);
-            Assert.Equal(BaselineMigration, history.Last());
+            if (predecessor)
+                Assert.Equal(UtcAssignmentPilotConstraintReference.History, history);
+            else
+                Assert.Equal(BaselineMigration, history.Last());
             var before = await RelationSecurityAsync(migrator);
             Assert.Empty(await ReadColumnsAsync(migrator));
+            if (captureBeforeAlter)
+                beforeAlter = await UtcAssignmentPilotConstraintReference.CaptureAsync(this, predecessor: false);
+            if (expectedBeforeAlter is not null)
+                Assert.Equal(expectedBeforeAlter, await UtcAssignmentPilotConstraintReference.CaptureAsync(this, predecessor: true));
 
             await using var tx = await migrator.BeginTransactionAsync();
             await ExecuteAsync(migrator, tx, "SET LOCAL ROLE zeka_client_owner");
@@ -79,9 +122,12 @@ internal sealed class UtcAssignmentPilotDatabase : IAsyncDisposable
             Assert.Equal(databaseOid, await VerifyIdentityAsync(migrator, "zeka_client_migrator"));
             Assert.Equal(history, await MigrationHistoryAsync(migrator));
             Assert.Equal(before, await RelationSecurityAsync(migrator));
-            await using var deployment = new DeploymentDbContext(
-                new DbContextOptionsBuilder<DeploymentDbContext>().UseNpgsql(migrator).Options);
-            await RlsSecurityManifestVerifier.VerifyAsync(deployment, typeof(ApplicationDbContext).Assembly);
+            if (!predecessor)
+            {
+                await using var deployment = new DeploymentDbContext(
+                    new DbContextOptionsBuilder<DeploymentDbContext>().UseNpgsql(migrator).Options);
+                await RlsSecurityManifestVerifier.VerifyAsync(deployment, typeof(ApplicationDbContext).Assembly);
+            }
             oid = databaseOid;
         }
 
@@ -90,6 +136,16 @@ internal sealed class UtcAssignmentPilotDatabase : IAsyncDisposable
         Assert.Equal(oid, await VerifyIdentityAsync(runtime, "zeka_client_runtime"));
         Assert.Equal(ExpectedColumns, await ReadColumnsAsync(runtime));
         await new RuntimeDatabaseIdentityValidator(RuntimeConnectionString, "zeka_client_runtime").StartAsync(default);
+
+        return beforeAlter;
+    }
+
+    internal async Task VerifyConstraintWitnessAfterInstallAsync()
+    {
+        if (!predecessor || oid == 0 || guardedReference is null)
+            throw new InvalidOperationException("The predecessor assignment fixture has not been admitted.");
+
+        Assert.Equal(guardedReference, await UtcAssignmentPilotConstraintReference.CaptureAsync(this, predecessor: true));
     }
 
     public async ValueTask DisposeAsync() => await fixture.DisposeAsync();

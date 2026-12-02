@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Infrastructure.IntegrationTests;
 
-public sealed class UtcAssignmentPilotIntegrityTests
+public sealed partial class UtcAssignmentPilotIntegrityTests
 {
     private const string InsufficientPrivilege = PostgresErrorCodes.InsufficientPrivilege;
     private const string IntervalConstraint = "CK_SocialCases_UtcAssignmentInterval";
