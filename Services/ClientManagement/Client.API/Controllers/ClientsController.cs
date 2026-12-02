@@ -7,6 +7,7 @@ using ClientManagement.Application.Clients.Commands.UpdateNativeLanguage;
 using ClientManagement.Application.Clients.Queries.GetClientDetail;
 using ClientManagement.Application.Clients.Queries.GetClients;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 
 namespace ClientManagement.API.Controllers
@@ -114,8 +115,9 @@ namespace ClientManagement.API.Controllers
             return clientId is { } saved ? Ok(new BeneficiaryCreatedV1(saved)) : NotFound();
         }
 
-        private bool HasRequestBody() =>
-            Request.ContentLength > 0 || Request.Headers.ContainsKey("Transfer-Encoding");
+        // Require the HTTP server to confirm that this request cannot carry a body.
+        private bool HasRequestBody() => Request.ContentLength > 0
+            || HttpContext.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody != false;
 
         [HttpPatch("native-language")]
         [ProducesResponseType(StatusCodes.Status200OK)]

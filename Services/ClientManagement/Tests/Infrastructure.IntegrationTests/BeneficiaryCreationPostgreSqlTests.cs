@@ -190,6 +190,28 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         Assert.Equal((0L, 0L, 0L), await CountsAsync(tx));
     }
 
+    [Theory]
+    [InlineData("creation-eligibility", false)]
+    [InlineData("creation-eligibility", true)]
+    [InlineData("creation-receipt", false)]
+    [InlineData("creation-receipt", true)]
+    public async Task Creation_metadata_reads_reject_framed_request_bodies(string route, bool chunked)
+    {
+        var access = new CurrentAccess();
+        await using var app = await HostAsync(access, fixture.Settings(access.Organisation));
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/clients/{route}");
+        request.Headers.Add("X-Test-User", access.Subject.ToString("D"));
+        request.Headers.Add("X-Organisation-Id", access.Organisation.ToString("D"));
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("D"));
+        request.Content = chunked ? JsonContent.Create(new { unexpected = true }) : new StringContent("{}");
+        if (chunked) request.Headers.TransferEncodingChunked = true;
+
+        using var client = app.GetTestClient();
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+    }
+
     private async Task<WebApplication> HostAsync(CurrentAccess access,
         IReadOnlyDictionary<string, string?> settings, IInterceptor? interceptor = null)
     {
