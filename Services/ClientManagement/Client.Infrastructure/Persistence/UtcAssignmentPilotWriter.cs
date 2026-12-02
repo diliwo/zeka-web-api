@@ -46,7 +46,7 @@ internal sealed class UtcAssignmentPilotWriter(
                 throw new TenantAccessException(AccessFailure.Denied);
 
             var start = default(DateTimeOffset);
-            var caseId = await transactions.ExecuteOrdinaryOnceAsync(async token =>
+            var caseId = await transactions.ExecutePilotAssignmentOnceAsync(async token =>
             {
                 await store.VerifyDatabaseAsync(token);
                 await locks.LockAsync(clientId, token);

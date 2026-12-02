@@ -45,6 +45,7 @@ internal sealed class UtcAssignmentPilotDatabase : IAsyncDisposable
     public UtcAssignmentPilotDatabase() => fixture = new(name);
 
     internal string RuntimeConnectionString => BindLoopback(fixture.RuntimeConnectionString);
+    internal string MigratorConnectionString => BindLoopback(fixture.MigratorConnectionString);
     internal string AdministratorConnectionString => BindLoopback(fixture.AdministratorConnectionString);
 
     internal UtcAssignmentPilotScope BindClient(int clientId)

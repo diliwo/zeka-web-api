@@ -1,6 +1,11 @@
+using System.Data.Common;
 using ClientManagement.Application.Common.Authorization;
+using ClientManagement.Application.Common.Exceptions;
 using ClientManagement.Core.Entities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
+using Npgsql;
 using Zeka.Extensions.MultiTenancy.Abstractions;
 
 namespace ClientManagement.Infrastructure.Persistence;
@@ -49,7 +54,8 @@ internal sealed class UtcAssignmentPilotScope
 // EF keys the model by context type, so the two shapes cannot share a cached model.
 internal sealed class UtcAssignmentPilotDbContext(DbContextOptions<ApplicationDbContext> options,
     ITenantContextAccessor tenant, TenantOperation operation, UtcAssignmentPilotScope scope)
-    : ApplicationDbContext(options, tenant, operation)
+    : ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>(options)
+        .AddInterceptors(AssignmentCommitInterceptor.Instance).Options, tenant, operation)
 {
     internal const string Start = "StartAtUtc";
     internal const string End = "EndAtUtc";
@@ -57,6 +63,108 @@ internal sealed class UtcAssignmentPilotDbContext(DbContextOptions<ApplicationDb
     internal const string EndProof = "EndUtcProvenance";
     internal UtcAssignmentPilotScope Scope { get; } = scope;
     private Guid? assignedMembership;
+    private AssignmentCommit? assignmentCommit;
+
+    internal async Task CommitAssignmentAsync(IDbContextTransaction transaction, CancellationToken cancellationToken)
+    {
+        var pending = new AssignmentCommit(transaction.GetDbTransaction(), transaction.TransactionId);
+        assignmentCommit = pending;
+        try
+        {
+            await transaction.CommitAsync(cancellationToken);
+            if (!pending.Confirmed)
+                throw new InvalidOperationException("The assignment pilot did not observe its provider commit.");
+        }
+        catch (ProviderCommitAbort abort)
+        {
+            if (abort.IsConflict) throw new SocialCaseTimelineMutationException();
+            throw new TenantAccessException(AccessFailure.Unavailable);
+        }
+        catch (Exception error)
+        {
+            throw new TenantCommitIndeterminateException(error);
+        }
+        finally
+        {
+            assignmentCommit = null;
+        }
+    }
+
+    internal static bool IsIntervalViolation(Exception error) => ProviderError(error) is PostgresException
+    {
+        SqlState: PostgresErrorCodes.CheckViolation,
+        SchemaName: "public",
+        TableName: "SocialCases",
+        ConstraintName: "CK_SocialCases_UtcAssignmentInterval"
+    };
+
+    internal static bool IsTransientStatementFailure(Exception error) => error is TimeoutException
+        || (ProviderError(error) switch
+        {
+            PostgresException serverError => IsTransientServerAbort(serverError)
+                || serverError.SqlState == PostgresErrorCodes.QueryCanceled,
+            NpgsqlException { InnerException: TimeoutException } => true,
+            _ => false
+        });
+
+    private static NpgsqlException? ProviderError(Exception error) => error switch
+    {
+        NpgsqlException providerError => providerError,
+        DbUpdateException { InnerException: NpgsqlException providerError } => providerError,
+        _ => null
+    };
+
+    private static bool IsTransientServerAbort(PostgresException error) => error.SqlState is
+        PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.LockNotAvailable;
+
+    private sealed record AssignmentCommit(DbTransaction Transaction, Guid TransactionId)
+    {
+        public bool Confirmed { get; set; }
+    }
+
+    private sealed class ProviderCommitAbort(bool isConflict)
+        : Exception("PostgreSQL rejected the pilot assignment before committing.")
+    {
+        public bool IsConflict { get; } = isConflict;
+    }
+
+    private sealed class AssignmentCommitInterceptor : DbTransactionInterceptor
+    {
+        internal static AssignmentCommitInterceptor Instance { get; } = new();
+
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context is not UtcAssignmentPilotDbContext { assignmentCommit: { } pending }
+                || !ReferenceEquals(pending.Transaction, transaction) || pending.TransactionId != eventData.TransactionId)
+                return result;
+
+            if (result.IsSuppressed || pending.Confirmed || transaction is not NpgsqlTransaction provider)
+                throw new InvalidOperationException("The assignment pilot cannot confirm its provider commit.");
+
+            // This interceptor runs after the supplied pre-COMMIT interceptors. Own only the actual provider
+            // call so a later EF acknowledgement callback cannot impersonate a known PostgreSQL abort.
+            try { await provider.CommitAsync(cancellationToken); }
+            catch (PostgresException error) when (error is
+                {
+                    SqlState: PostgresErrorCodes.ExclusionViolation,
+                    SchemaName: "public",
+                    TableName: "SocialCases",
+                    ConstraintName: "EX_SocialCases_UtcAssignmentOverlap"
+                })
+            {
+                throw new ProviderCommitAbort(isConflict: true);
+            }
+            catch (PostgresException error) when (IsTransientServerAbort(error))
+            {
+                throw new ProviderCommitAbort(isConflict: false);
+            }
+
+            pending.Confirmed = true;
+            // EF still runs its acknowledgement callbacks. Suppress only the duplicate provider COMMIT.
+            return InterceptionResult.Suppress();
+        }
+    }
 
     internal void SetPilotAssignedMembership(Guid? activeMembershipId) => assignedMembership = activeMembershipId;
 
@@ -152,7 +260,11 @@ internal sealed class UtcAssignmentPilotStore(UtcAssignmentPilotDbContext databa
         entry.Property<DateTimeOffset?>(UtcAssignmentPilotDbContext.Start).CurrentValue = start;
         entry.Property<short?>(UtcAssignmentPilotDbContext.StartProof).CurrentValue = ExplicitInstant;
         entry.Property<short?>(UtcAssignmentPilotDbContext.EndProof).CurrentValue = ExplicitOpen;
-        await database.SaveChangesAsync(cancellationToken);
+        try { await database.SaveChangesAsync(cancellationToken); }
+        catch (Exception error) when (UtcAssignmentPilotDbContext.IsIntervalViolation(error))
+        {
+            throw new SocialCaseTimelineMutationException();
+        }
         return assignment.Id;
     }
 

@@ -68,6 +68,55 @@ public sealed class UtcAssignmentPilotHttpTests
     public Task Real_Auth_preserves_committed_UTC_append_when_acknowledgement_is_lost() =>
         VerifyAssignmentAsync(loseAcknowledgement: true);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Real_Auth_maps_provider_interval_rejection_to_conflict_without_fencing(bool deferred)
+    {
+        await using var database = new UtcAssignmentPilotDatabase();
+        await database.InitializeAsync();
+        await using var auth = await UtcAssignmentPilotAuth.StartAsync(database);
+        var owner = await auth.SignInAsync("owner");
+        var worker = await auth.SignInAsync("worker");
+        var clock = new PilotClock();
+        var scenario = await SeedAsync(database, auth, clock);
+        await UtcAssignmentPilotIntegritySchema.InstallAsync(database);
+        Assert.True(await UtcAssignmentPilotIntegritySchema.SetAdmissionAsync(database, Organisation, scenario.ClientId, isOpen: true));
+        var initial = await ReadTimelineAsync(database, scenario.ClientId);
+        Assert.Single(initial);
+        var fault = new ProviderIntervalFault(clock.GetUtcNow(), deferred);
+        var probes = new AuthorityProbes();
+        var notices = new Notices();
+        await using var app = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices,
+            providerIntervalFault: fault);
+        using var http = app.GetTestClient();
+
+        await ExpectAsync(http, worker, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.Forbidden);
+        Assert.Equal(0, fault.Attempts);
+        probes.Begin(owner);
+        using var request = Request(owner, scenario.ClientId, auth.Membership("successor"));
+        using var response = await http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Empty(await response.Content.ReadAsStringAsync());
+        var authority = probes.End();
+        Assert.Equal(2, authority.Count());
+        Assert.Single(authority.Where(probe => !probe.Target && probe.Status == HttpStatusCode.OK));
+        Assert.Single(authority.Where(probe => probe.Target && probe.Status == HttpStatusCode.NoContent));
+        Assert.All(authority, probe => Assert.True(probe.OriginalBearer));
+        Assert.Equal(1, fault.Attempts);
+        Assert.Equal(deferred ? 1 : 0, fault.SuccessfulStatements);
+        Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
+        Assert.Empty(notices.Cases);
+
+        // A confirmed abort leaves the same host able to serve an independently authorized read.
+        clock.BeforeHandover = true;
+        using var read = await GetAsync(http, worker, Identity(scenario.ClientId));
+        Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+        await ExpectAsync(http, owner, scenario.ClientId, Guid.Empty, HttpStatusCode.Forbidden);
+        Assert.Equal(1, fault.Attempts);
+        Assert.Empty(notices.Cases);
+    }
+
     private static async Task VerifyAssignmentAsync(bool loseAcknowledgement)
     {
         await using var database = new UtcAssignmentPilotDatabase();
@@ -80,6 +129,8 @@ public sealed class UtcAssignmentPilotHttpTests
 
         var clock = new PilotClock();
         var scenario = await SeedAsync(database, auth, clock);
+        await UtcAssignmentPilotIntegritySchema.InstallAsync(database);
+        Assert.True(await UtcAssignmentPilotIntegritySchema.SetAdmissionAsync(database, Organisation, scenario.ClientId, isOpen: true));
         var probes = new AuthorityProbes();
         var notices = new Notices();
         var initial = await ReadTimelineAsync(database, scenario.ClientId);
@@ -249,7 +300,7 @@ public sealed class UtcAssignmentPilotHttpTests
 
     private static async Task<WebApplication> StartClientAsync(UtcAssignmentPilotDatabase database,
         UtcAssignmentPilotAuth auth, int clientId, TimeProvider clock, AuthorityProbes probes, Notices notices,
-        CommitAcknowledgementFault? acknowledgement = null)
+        CommitAcknowledgementFault? acknowledgement = null, ProviderIntervalFault? providerIntervalFault = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -291,6 +342,7 @@ public sealed class UtcAssignmentPilotHttpTests
         builder.Services.AddScoped<UtcAssignmentPilotWriter>();
         builder.Services.AddSingleton<INotificationHandler<UtcAssignmentPilotCommitted>>(notices);
         builder.Services.AddUtcAssignmentPilotReaders();
+        if (providerIntervalFault is not null) builder.Services.AddSingleton<IInterceptor>(providerIntervalFault);
         if (acknowledgement is not null)
         {
             builder.Services.AddSingleton<IInterceptor>(acknowledgement);
@@ -515,8 +567,54 @@ public sealed class UtcAssignmentPilotHttpTests
             var context = eventData.Context ?? throw new InvalidOperationException("The test did not observe the writing context.");
             CommittedCaseId = Assert.Single(context.ChangeTracker.Entries<SocialCase>()
                 .Where(entry => entry.State == EntityState.Unchanged && entry.Entity.Id > 0)).Entity.Id;
-            throw new InvalidOperationException("Synthetic loss of acknowledgement after provider COMMIT.");
+            throw new PostgresException("Synthetic loss of acknowledgement after provider COMMIT.",
+                "ERROR", "ERROR", PostgresErrorCodes.ExclusionViolation,
+                schemaName: "public", tableName: "SocialCases", constraintName: "EX_SocialCases_UtcAssignmentOverlap");
         }
+    }
+
+    private sealed class ProviderIntervalFault(DateTimeOffset boundary, bool deferred) : DbCommandInterceptor
+    {
+        internal int Attempts { get; private set; }
+        internal int SuccessfulStatements { get; private set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (!IsAssignmentInsert(command, eventData))
+                return ValueTask.FromResult(result);
+
+            Attempts++;
+            Assert.Equal(1, Attempts);
+            Assert.False(result.HasResult);
+            var prior = boundary.AddTicks(-TimeSpan.TicksPerMicrosecond);
+            var utcStart = Assert.Single(command.Parameters.OfType<NpgsqlParameter>().Where(parameter =>
+                parameter.NpgsqlDbType == NpgsqlDbType.TimestampTz
+                && parameter.Value is DateTimeOffset instant && instant == boundary));
+            utcStart.Value = prior;
+            if (deferred)
+            {
+                var legacyStart = Assert.Single(command.Parameters.OfType<NpgsqlParameter>().Where(parameter =>
+                    parameter.NpgsqlDbType == NpgsqlDbType.Timestamp
+                    && parameter.Value is DateTime mirror && mirror == AsMirror(boundary)));
+                legacyStart.Value = AsMirror(prior);
+            }
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData eventData,
+            DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            if (IsAssignmentInsert(command, eventData))
+                SuccessfulStatements++;
+            return ValueTask.FromResult(result);
+        }
+
+        private static bool IsAssignmentInsert(DbCommand command, CommandEventData eventData) =>
+            eventData.Context is UtcAssignmentPilotDbContext
+            && eventData.CommandSource == CommandSource.SaveChanges
+            && command.CommandText.TrimStart().StartsWith("INSERT INTO ", StringComparison.Ordinal)
+            && command.CommandText.Contains("\"SocialCases\"", StringComparison.Ordinal);
     }
 
     private sealed class CaseInserts : DbCommandInterceptor
