@@ -11,6 +11,7 @@ namespace ClientManagement.Infrastructure.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
+            migrationBuilder.Sql("SET LOCAL ROLE zeka_client_owner;");
             migrationBuilder.AlterColumn<string>(
                 name: "UserName",
                 table: "SocialWorkers",

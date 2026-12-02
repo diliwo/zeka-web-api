@@ -24,7 +24,7 @@ public sealed class PostgreSqlRlsRuntimeDatabase : IAsyncLifetime
     private const string MigratorPassword = "test-migrator-password";
     private const string RuntimePassword = "test-runtime-password";
     private const string RecoveryPassword = "test-recovery-password";
-    private readonly PostgreSqlContainer postgres = new PostgreSqlBuilder("postgres:17-alpine").Build();
+    private readonly PostgreSqlContainer postgres = CreatePostgreSqlFixture();
     private int nextPartnerNumber = 9000;
 
     public string RuntimeConnectionString => new NpgsqlConnectionStringBuilder(postgres.GetConnectionString())
@@ -68,6 +68,22 @@ public sealed class PostgreSqlRlsRuntimeDatabase : IAsyncLifetime
     }
 
     public Task DisposeAsync() => postgres.DisposeAsync().AsTask();
+
+    private static PostgreSqlContainer CreatePostgreSqlFixture()
+    {
+        var builder = new PostgreSqlBuilder("postgres:17-alpine");
+        if (OperatingSystem.IsWindows())
+        {
+            // The fixture owns its cleanup. Keep its database port on Windows loopback.
+            builder = builder
+                .WithLabel(DotNet.Testcontainers.Containers.ResourceReaper.ResourceReaperSessionLabel, Guid.NewGuid().ToString("D"))
+                .WithLabel("zeka.adminarea.pg-fixture", "windows-loopback")
+                .WithCreateParameterModifier(parameters =>
+                    parameters.HostConfig.PortBindings["5432/tcp"].Single().HostIP = "127.0.0.1");
+        }
+
+        return builder.Build();
+    }
 
     public async Task SeedTeamAsAdministratorAsync(Guid organisation, string name)
     {
@@ -125,7 +141,8 @@ public sealed class PostgreSqlRlsRuntimeDatabase : IAsyncLifetime
         if (!pending.SequenceEqual([
                 "20260917212648_DurableDocumentFileOperations",
                 "20260928074338_Life01AdminAreaExportParticipant",
-                "20260928150135_Life02AdminAreaClosureParticipant"
+                "20260928150135_Life02AdminAreaClosureParticipant",
+                "20261202190000_CaseWorkerStaffWithoutTeam"
             ], StringComparer.Ordinal))
             throw new InvalidOperationException(
                 $"Supported upgrade checkpoint drifted: [{string.Join(", ", pending)}].");
@@ -234,7 +251,8 @@ public sealed class PostgreSqlRlsRuntimeEvidenceTests(PostgreSqlRlsRuntimeDataba
         var applied = new List<string>();
         while (await reader.ReadAsync()) applied.Add(reader.GetString(0));
         Assert.Contains("20260912180000_PostgreSqlRlsAndRuntimeRoles", applied);
-        Assert.Equal("20260928150135_Life02AdminAreaClosureParticipant", applied[^1]);
+        Assert.Contains("20260928150135_Life02AdminAreaClosureParticipant", applied);
+        Assert.Equal("20261202190000_CaseWorkerStaffWithoutTeam", applied[^1]);
     }
 
     [Fact]

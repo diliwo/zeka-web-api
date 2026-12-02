@@ -10,6 +10,7 @@ public sealed class CaseWorkerStaffWithoutTeam : Migration
 {
     protected override void Up(MigrationBuilder migrationBuilder) =>
         migrationBuilder.Sql("""
+            SET LOCAL ROLE zeka_adminarea_owner;
             ALTER TABLE public."StaffMembers"
               ALTER COLUMN "TeamId" DROP NOT NULL,
               ALTER COLUMN "FirstName" TYPE character varying(100),

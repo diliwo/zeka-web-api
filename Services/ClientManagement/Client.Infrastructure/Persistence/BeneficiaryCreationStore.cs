@@ -27,9 +27,13 @@ internal sealed class BeneficiaryCreationStore(ApplicationDbContext database, Te
     {
         await scope.DemandAsync(database, attempt, oldScope, organisation, cancellationToken);
 
-        // A creation fixture starts empty and admits only internally attributable new records.
-        // Include hidden rows to avoid admitting unverified history through a filter.
-        var clients = await database.Clients.IgnoreQueryFilters().AsNoTracking()
+        // Count all RLS-visible rows before reading through the normal EF filters. A hidden or
+        // unverified row must invalidate the cohort without turning off those filters.
+        var counts = await ReadCohortCountsAsync(organisation, cancellationToken);
+        if (counts.Clients > MaxBeneficiaries || counts.Clients != counts.Cases || counts.Clients != counts.Receipts)
+            throw BeneficiaryCreationSyntheticScope.Unavailable();
+
+        var clients = await database.Clients.AsNoTracking()
             .Where(c => c.OrganisationId == organisation).Take(MaxBeneficiaries + 1)
             .Select(c => new
             {
@@ -42,17 +46,17 @@ internal sealed class BeneficiaryCreationStore(ApplicationDbContext database, Te
                 Country = EF.Property<string?>(c, "AddressCountry"),
                 c.EmailAddresses, c.PhoneNumbers, c.Ssn, c.ReferenceNumber
             }).ToArrayAsync(cancellationToken);
-        var assignments = await database.SocialCases.IgnoreQueryFilters().AsNoTracking()
+        var assignments = await database.SocialCases.AsNoTracking()
             .Where(s => s.OrganisationId == organisation).Take(MaxBeneficiaries + 1)
             .Select(s => new
             {
                 s.ClientId, s.SocialWorkerId, WorkerMembershipId = (Guid?)s.SocialWorker.OrganisationMembershipId,
                 s.StartDate, s.StartedAtUtc, s.EndDate, s.Softdelete
             }).ToArrayAsync(cancellationToken);
-        var receipts = await database.IdempotencyReceipts.IgnoreQueryFilters().AsNoTracking()
+        var receipts = await database.IdempotencyReceipts.AsNoTracking()
             .Where(r => r.OrganisationId == organisation && r.Operation == Operation)
             .Take(MaxBeneficiaries + 1).ToArrayAsync(cancellationToken);
-        if (clients.Length > MaxBeneficiaries || clients.Length != assignments.Length || clients.Length != receipts.Length)
+        if (clients.Length != counts.Clients || assignments.Length != counts.Cases || receipts.Length != counts.Receipts)
             throw BeneficiaryCreationSyntheticScope.Unavailable();
 
         var assignmentsByClient = assignments.ToLookup(s => s.ClientId);
@@ -83,6 +87,38 @@ internal sealed class BeneficiaryCreationStore(ApplicationDbContext database, Te
                 member, subject, saved[0].ClientKey, input, cases[0].SocialWorkerId, instant);
             if (!EqualDigest(expected, saved[0].CanonicalMetadata))
                 throw BeneficiaryCreationSyntheticScope.Unavailable();
+        }
+    }
+
+    private async Task<(int Clients, int Cases, int Receipts)> ReadCohortCountsAsync(
+        Guid organisation, CancellationToken cancellationToken)
+    {
+        await using var command = database.Database.GetDbConnection().CreateCommand();
+        command.Transaction = database.Database.CurrentTransaction?.GetDbTransaction();
+        command.CommandText = """
+            SELECT
+                (SELECT count(*)::integer FROM (
+                    SELECT 1 FROM public."Clients" WHERE "OrganisationId" = @organisation LIMIT @limit) AS clients),
+                (SELECT count(*)::integer FROM (
+                    SELECT 1 FROM public."SocialCases" WHERE "OrganisationId" = @organisation LIMIT @limit) AS cases),
+                (SELECT count(*)::integer FROM (
+                    SELECT 1 FROM public."IdempotencyReceipts" WHERE "OrganisationId" = @organisation
+                       AND "Operation" = @operation LIMIT @limit) AS receipts)
+            """;
+        AddParameter("organisation", organisation);
+        AddParameter("operation", Operation);
+        AddParameter("limit", MaxBeneficiaries + 1);
+        if (!attempt.Allows(command)) throw BeneficiaryCreationSyntheticScope.Unavailable();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) throw BeneficiaryCreationSyntheticScope.Unavailable();
+        return (reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2));
+
+        void AddParameter(string name, object value)
+        {
+            var parameter = command.CreateParameter();
+            parameter.ParameterName = name;
+            parameter.Value = value;
+            command.Parameters.Add(parameter);
         }
     }
 
@@ -142,7 +178,7 @@ internal sealed class BeneficiaryCreationStore(ApplicationDbContext database, Te
         CreateBeneficiaryV1 input, string idempotencyKey, DateTimeOffset startsAtUtc, CancellationToken cancellationToken)
     {
         DemandActor(actor);
-        if (await database.Clients.IgnoreQueryFilters().AsNoTracking().CountAsync(
+        if (await database.Clients.AsNoTracking().CountAsync(
                 c => c.OrganisationId == actor.OrganisationId, cancellationToken) >= MaxBeneficiaries)
             throw BeneficiaryCreationSyntheticScope.Unavailable();
 

@@ -2,7 +2,7 @@
   "schema": "zeka-owner-sql-referenced-source-boundary/v1",
   "reviewPolicy": "Every referenced compiled source/project file-set or byte change requires explicit source review and manifest acceptance; no automatic enrollment.",
   "baseRevision": "4806b71bfcfb168d53592692a935374981106af8",
-  "sourceGraphSha256": "2db9fdc4c4c9603e55fd3b7088d4af9207edd596ec5e414323302be1681d6d45",
+  "sourceGraphSha256": "d9a75c7977737ea8d9422913aba3e20df005174a68f67dfc68733fa5625967c2",
   "runtimeOnlySources": {
     "Services/AdminAreaManagement/AdminAreaManagement.Infrastructure/Closures/AdminAreaClosureGate.cs": {
       "sha256": "31feff4756e455cd900c14201868fd55d18850849f71a9dc872a6039acc85c9d",
@@ -84,6 +84,16 @@
       "classification": "service-runtime-only",
       "reason": "Disabled, unregistered privileged time-zone command SQL is outside the current owner provisioning flow."
     },
+    "Services/ClientManagement/Client.Infrastructure/Persistence/BeneficiaryCreationStore.cs": {
+      "sha256": "82a5523452b365a1b44dd763d02a80203163016ee587783b19652c07efd1ce38",
+      "classification": "service-runtime-only",
+      "reason": "Existing restricted Client runtime transaction only; verifies tenant-bound synthetic provenance and receipt metadata. Deployment uses the separate DeploymentDbContext."
+    },
+    "Services/ClientManagement/Client.Infrastructure/Persistence/BeneficiaryCreationSyntheticScope.cs": {
+      "sha256": "ec2d50b71ecb7de4916f5f36b75d121a7a8639a9afdda33bbcfc3cd75b6df988",
+      "classification": "service-runtime-only",
+      "reason": "Client runtime-only profile identity and catalog reads under the restricted tenant transaction. The privileged installer does not construct this runtime service."
+    },
     "Services/ClientManagement/Client.Infrastructure/Persistence/ClientParentLock.cs": {
       "sha256": "1d4cba466af30cb9c1eb3a572c6fa2f50ab1d6c70b23c4efcb3a5a29ed1c995d",
       "classification": "service-runtime-only",
@@ -100,7 +110,7 @@
       "reason": "Existing Client runtime context, parent-lock, tenant-attempt or explicit lifecycle participant SQL outside the current owner tooling flow; migrator uses its separate deployment context."
     },
     "Services/ClientManagement/Client.Infrastructure/Persistence/Lifecycle/ClientOrganisationExportParticipant.cs": {
-      "sha256": "b494301e576ec1b6b3bafb6953d66db39c4b27e09d91f361f29afbe78b30b480",
+      "sha256": "6d8e7ab427575a1297885c9a5fdd996f9196cdc6db38117de64bef4bb9ffb72c",
       "classification": "service-runtime-only",
       "reason": "Existing Client runtime context, parent-lock, tenant-attempt or explicit lifecycle participant SQL outside the current owner tooling flow; migrator uses its separate deployment context."
     },
