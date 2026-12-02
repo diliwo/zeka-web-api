@@ -45,16 +45,17 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         await using var app = await HostAsync(access, settings);
         using var client = app.GetTestClient();
         var key = Guid.NewGuid().ToString("D");
+        string[] emails = ["synthetic.primary@example.test", "synthetic.alternate@example.test"];
 
-        using var created = await SendAsync(client, access, key, HttpMethod.Post);
+        using var created = await SendAsync(client, access, key, HttpMethod.Post, emails: emails);
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
         Assert.True(created.Headers.CacheControl?.NoStore);
         var clientId = await ReadClientIdAsync(created);
 
-        using var duplicate = await SendAsync(client, access, key, HttpMethod.Post);
+        using var duplicate = await SendAsync(client, access, key, HttpMethod.Post, emails: emails);
         Assert.Equal(HttpStatusCode.Created, duplicate.StatusCode);
         Assert.Equal(clientId, await ReadClientIdAsync(duplicate));
-        using var conflicting = await SendAsync(client, access, key, HttpMethod.Post, "Changed");
+        using var conflicting = await SendAsync(client, access, key, HttpMethod.Post, "Changed", emails: emails);
         Assert.Equal(HttpStatusCode.Conflict, conflicting.StatusCode);
         using (var json = JsonDocument.Parse(await conflicting.Content.ReadAsStringAsync()))
         {
@@ -66,6 +67,19 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         using var receipt = await SendAsync(client, access, key, HttpMethod.Get);
         Assert.Equal(HttpStatusCode.OK, receipt.StatusCode);
         Assert.Equal(clientId, await ReadClientIdAsync(receipt));
+
+        using var contactsRequest = new HttpRequestMessage(HttpMethod.Get,
+            $"/api/v1/beneficiaries/my-clients/{clientId}/contacts");
+        contactsRequest.Headers.Add("X-Test-User", access.Subject.ToString("D"));
+        contactsRequest.Headers.Add("X-Organisation-Id", access.Organisation.ToString("D"));
+        using var contacts = await client.SendAsync(contactsRequest);
+        Assert.Equal(HttpStatusCode.OK, contacts.StatusCode);
+        Assert.True(contacts.Headers.CacheControl?.NoStore);
+        using (var json = JsonDocument.Parse(await contacts.Content.ReadAsStringAsync()))
+        {
+            Assert.Equal(emails, json.RootElement.GetProperty("emails").EnumerateArray()
+                .Select(value => value.GetString()));
+        }
 
         await using var readback = await OpenRestrictedAsync();
         await using var tx = await readback.BeginTransactionAsync();
@@ -112,10 +126,15 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         using var client = app.GetTestClient();
         var key = Guid.NewGuid().ToString("D");
 
-        await Assert.ThrowsAsync<ReceiptWriteFault>(async () =>
+        using var failed = await SendAsync(client, access, key, HttpMethod.Post);
+        Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
+        using (var json = JsonDocument.Parse(await failed.Content.ReadAsStringAsync()))
         {
-            using var response = await SendAsync(client, access, key, HttpMethod.Post);
-        });
+            var problem = json.RootElement;
+            Assert.Equal(500, problem.GetProperty("status").GetInt32());
+            Assert.Equal("An error occurred while processing your request.", problem.GetProperty("title").GetString());
+            Assert.True(!problem.TryGetProperty("detail", out var detail) || detail.ValueKind == JsonValueKind.Null);
+        }
         Assert.Equal(1, fault.Attempts);
         Assert.Equal((1L, 1L, 1L), fault.BeforeRollback);
 
@@ -156,8 +175,15 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         }
 
         await using var readback = await OpenRestrictedAsync();
+        await using (var absentScope = await readback.BeginTransactionAsync())
+        {
+            var rejection = await Assert.ThrowsAsync<PostgresException>(() => CountsAsync(absentScope));
+            Assert.Equal("P0001", rejection.SqlState);
+            Assert.Equal("Tenant database context is invalid.", rejection.MessageText);
+            await absentScope.RollbackAsync();
+        }
+
         await using var tx = await readback.BeginTransactionAsync();
-        Assert.Equal((0L, 0L, 0L), await CountsAsync(tx));
         await SelectOrganisationAsync(tx, approved.Organisation);
         Assert.Equal((1L, 1L, 1L), await CountsAsync(tx));
         await SelectOrganisationAsync(tx, foreign.Organisation);
@@ -252,7 +278,8 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
     }
 
     private static async Task<HttpResponseMessage> SendAsync(HttpClient client, CurrentAccess access,
-        string key, HttpMethod method, string lastName = "Beneficiary", Guid? organisation = null)
+        string key, HttpMethod method, string lastName = "Beneficiary", Guid? organisation = null,
+        string[]? emails = null)
     {
         using var request = new HttpRequestMessage(method,
             method == HttpMethod.Post ? "/api/clients" : "/api/clients/creation-receipt");
@@ -260,7 +287,7 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         request.Headers.Add("X-Organisation-Id", (organisation ?? access.Organisation).ToString("D"));
         request.Headers.Add("Idempotency-Key", key);
         if (method == HttpMethod.Post)
-            request.Content = JsonContent.Create(new { contractVersion = 1, firstName = "Synthetic", lastName });
+            request.Content = JsonContent.Create(new { contractVersion = 1, firstName = "Synthetic", lastName, emails });
         return await client.SendAsync(request);
     }
 
