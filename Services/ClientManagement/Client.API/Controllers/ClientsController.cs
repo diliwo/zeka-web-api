@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.Json;
 using ClientManagement.Application.BeneficiaryCreation;
 using ClientManagement.API.Filters;
 using System.ComponentModel.DataAnnotations;
@@ -13,6 +14,8 @@ namespace ClientManagement.API.Controllers
     [ApiExceptionFilter]
     public class ClientsController : ApiControllerBase
     {
+        private static readonly JsonSerializerOptions DetailResponseJson = new(JsonSerializerDefaults.Web);
+
         [HttpGet]
         [ClientManagement.API.Services.TenantRequestPolicy(typeof(GetClientsQuery))]
         public async Task<ActionResult<ClientsDto>> GetAll()
@@ -44,8 +47,10 @@ namespace ClientManagement.API.Controllers
         public async Task<ActionResult<ClientsDto>> Get(int clientid)
         {
             var vm = await Mediator.Send(new GetClientDetailQuery() { ClientId = clientid });
+            if (vm is null) return NotFound();
 
-            return vm is null ? NotFound() : Ok(vm);
+            // Keep the legacy shape when the optional new dossier fields are absent.
+            return Content(JsonSerializer.Serialize(vm, DetailResponseJson), "application/json");
         }
 
         [HttpPost]

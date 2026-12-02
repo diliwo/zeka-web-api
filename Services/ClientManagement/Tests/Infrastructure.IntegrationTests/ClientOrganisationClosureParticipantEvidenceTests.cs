@@ -69,7 +69,7 @@ public sealed class ClientOrganisationClosureParticipantEvidenceTests(PostgreSql
         Assert.Equal(completed.ReceiptHash, replay.ReceiptHash);
 
         var application = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            ExecuteActualBeneficiaryCreation(providerA, organisation));
+            ExecuteActualBeneficiaryCreation(organisation));
         Assert.Equal("organisation_closure_fence_active", application.Message);
         var oneShot = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             InTenant(providerA, organisation, async services =>
@@ -489,26 +489,29 @@ public sealed class ClientOrganisationClosureParticipantEvidenceTests(PostgreSql
                 await services.GetRequiredService<ApplicationDbContext>().SaveChangesAsync(token);
             }, default));
 
-    private static async Task<int> ExecuteActualBeneficiaryCreation(IServiceProvider provider, Guid organisation)
+    private async Task<int> ExecuteActualBeneficiaryCreation(Guid organisation)
     {
+        var services = ProductionServices();
+        services.AddScoped(provider =>
+        {
+            var tenant = provider.GetRequiredService<TenantContextScope>();
+            var membership = new AuthorizedTenantMembership(
+                organisation,
+                Guid.NewGuid(),
+                ["Clients.Create", "Clients.ViewAll"],
+                "life-02-client-evidence",
+                DateTimeOffset.UtcNow);
+            return new TenantOperation(
+                new FixedTenantAccess(membership),
+                new FixedOperationIdentity(organisation, Guid.NewGuid().ToString("D")),
+                tenant,
+                tenant);
+        });
+        services.AddScoped<BeneficiaryCreationService>();
+
+        await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();
-        var tenant = scope.ServiceProvider.GetRequiredService<TenantContextScope>();
-        var membership = new AuthorizedTenantMembership(
-            organisation,
-            Guid.NewGuid(),
-            ["Clients.Create", "Clients.ViewAll"],
-            "life-02-client-evidence",
-            DateTimeOffset.UtcNow);
-        var operation = new TenantOperation(
-            new FixedTenantAccess(membership),
-            new FixedOperationIdentity(organisation, Guid.NewGuid().ToString("D")),
-            tenant,
-            tenant);
-        var creation = new BeneficiaryCreationService(operation,
-            scope.ServiceProvider.GetRequiredService<ITenantTransactionExecutor>(),
-            scope.ServiceProvider.GetRequiredService<IClientParentLock>(),
-            scope.ServiceProvider.GetRequiredService<IBeneficiaryCreationStore>(), TimeProvider.System,
-            scope.ServiceProvider.GetRequiredService<ClientManagement.Application.Clients.Queries.MyClients.IMyClientsReadSnapshot>());
+        var creation = scope.ServiceProvider.GetRequiredService<BeneficiaryCreationService>();
         var input = new CreateBeneficiaryV1("Fictional", "Beneficiary", null, null, null, null, null, null,
             null, null, null, [], []);
         return await creation.CreateAsync(input, Guid.NewGuid().ToString("D"), default);

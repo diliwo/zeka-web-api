@@ -127,7 +127,7 @@ public sealed class MappingCharacterizationTests(PostgreSqlClientRuntimeDatabase
         await Observe("client-list-null-email", other, clients, "Clients.ViewAll",
             r => new GetClientsQuery.GetClientsQueryHandler(r).Handle(clients, default),
             x => { var row = Assert.Single(x.Clients); Assert.Equal(other.Client, row.ClientId); Assert.Null(row.EmailAddress); });
-        var search = new GetClientsBySearchTextQuery { SearchText = "synthetic-own" };
+        var search = new GetClientsBySearchTextQuery { SearchText = "Synthetic" };
         await Observe("client-search", own, search, "Clients.ViewAssigned",
             r => new GetClientsBySearchTextQuery.GetClientsBySearchTextQueryHandler(r).Handle(search, default),
             x => Assert.Equal(own.Client, Assert.Single(x.Clients).ClientId));

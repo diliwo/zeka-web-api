@@ -76,28 +76,33 @@ public sealed partial class DossierLookupHttpTests
     {
         var access = new Access(assignedOnly: false);
         var id = await Seed(access.Organisation, access.Membership);
+        var (niss, reference) = await ReadRetiredIdentifiers(access.Organisation, id);
         await using var app = await Host(access);
         using var client = Client(app, access.Organisation);
         foreach (var name in new[] { "synthetic", "CLIENT" })
             Assert.Equal(id, Assert.Single((await Lookup(client, name)).Items).Id);
-        foreach (var nonName in new[] { "dossier-test", "example.invalid", "Test street" })
+        foreach (var nonName in new[] { "dossier-test", "example.invalid", "Test street", niss, reference })
             Assert.Empty((await Lookup(client, nonName)).Items);
-        using var search = await client.PostAsJsonAsync("/api/clients/search", new { searchText = "dossier-test" });
+        foreach (var retired in new[] { niss, reference })
+        {
+            using var retiredSearch = await client.PostAsJsonAsync("/api/clients/search", new { searchText = retired });
+            Assert.Equal(HttpStatusCode.OK, retiredSearch.StatusCode);
+            using var retiredSearchJson = JsonDocument.Parse(await retiredSearch.Content.ReadAsStringAsync());
+            Assert.Empty(retiredSearchJson.RootElement.GetProperty("clients").EnumerateArray());
+        }
+        using var search = await client.PostAsJsonAsync("/api/clients/search", new { searchText = "Synthetic" });
         Assert.Equal(HttpStatusCode.OK, search.StatusCode);
         using var searchJson = JsonDocument.Parse(await search.Content.ReadAsStringAsync());
         var legacy = Assert.Single(searchJson.RootElement.GetProperty("clients").EnumerateArray());
-        var niss = legacy.GetProperty("ssn").GetString()!;
-        Assert.Empty((await Lookup(client, niss)).Items);
         using var list = await client.GetAsync("/api/clients");
         Assert.Equal(HttpStatusCode.OK, list.StatusCode);
         using var listJson = JsonDocument.Parse(await list.Content.ReadAsStringAsync());
         foreach (var item in new[] { legacy, Assert.Single(listJson.RootElement.GetProperty("clients").EnumerateArray()) })
         {
-            Assert.Equal(new[] { "clientId", "emailAddress", "gender", "name", "ssn" }, Keys(item));
+            Assert.Equal(new[] { "clientId", "emailAddress", "gender", "name" }, Keys(item));
             Assert.Equal(id, item.GetProperty("clientId").GetInt32());
             Assert.Equal("Client Synthetic", item.GetProperty("name").GetString());
             Assert.Equal("synthetic@example.invalid", item.GetProperty("emailAddress").GetString());
-            Assert.Equal(niss, item.GetProperty("ssn").GetString());
         }
         // The separate existing direct-detail tests assert the complete legacy success shape and 404 equivalence.
     }
@@ -238,6 +243,27 @@ public sealed partial class DossierLookupHttpTests
         }).ToArray();
         Assert.InRange(items.Length, 0, 20);
         return (root.GetProperty("hasMore").GetBoolean(), items);
+    }
+
+    private async Task<(string Niss, string Reference)> ReadRetiredIdentifiers(Guid organisation, int id)
+    {
+        await using var connection = new NpgsqlConnection(database.RuntimeConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using (var scope = new NpgsqlCommand("SELECT set_config('zeka.organisation_id', @id, true)", connection, transaction))
+        {
+            scope.Parameters.AddWithValue("id", organisation.ToString("D"));
+            await scope.ExecuteNonQueryAsync();
+        }
+        await using var command = new NpgsqlCommand("""
+            SELECT "Ssn", "ReferenceNumber" FROM public."Clients"
+            WHERE "OrganisationId" = @organisation AND "Id" = @id
+            """, connection, transaction);
+        command.Parameters.AddWithValue("organisation", organisation);
+        command.Parameters.AddWithValue("id", id);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return (reader.GetString(0), reader.GetString(1));
     }
 
     private static string[] Keys(JsonElement element) => element.EnumerateObject()
