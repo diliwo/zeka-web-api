@@ -3,6 +3,7 @@ using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using ClientManagement.API;
 using ClientManagement.API.Controllers;
 using ClientManagement.API.Services;
@@ -60,7 +61,14 @@ public sealed class UtcAssignmentPilotHttpTests
     }
 
     [Fact]
-    public async Task Real_Auth_authorizes_one_adjacent_UTC_append_and_the_restricted_provider_guards_it()
+    public Task Real_Auth_authorizes_one_adjacent_UTC_append_and_the_restricted_provider_guards_it() =>
+        VerifyAssignmentAsync(loseAcknowledgement: false);
+
+    [Fact]
+    public Task Real_Auth_preserves_committed_UTC_append_when_acknowledgement_is_lost() =>
+        VerifyAssignmentAsync(loseAcknowledgement: true);
+
+    private static async Task VerifyAssignmentAsync(bool loseAcknowledgement)
     {
         await using var database = new UtcAssignmentPilotDatabase();
         await database.InitializeAsync();
@@ -79,31 +87,35 @@ public sealed class UtcAssignmentPilotHttpTests
         Assert.Equal(clock.GetUtcNow(), initial[0].End);
         Assert.Empty(await ReadTimelineAsync(database, scenario.ClientId, Guid.NewGuid()));
 
-        var acknowledgement = new CommitAcknowledgementFault(afterProviderCommit: false);
-        await using (var uncertain = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices, acknowledgement))
+        if (loseAcknowledgement)
         {
-            using var caller = uncertain.GetTestClient();
-            clock.BeforeHandover = true;
-            using (var before = await GetAsync(caller, worker, Identity(scenario.ClientId)))
-                Assert.Equal(HttpStatusCode.OK, before.StatusCode);
-            clock.BeforeHandover = false;
-            probes.Begin(owner);
-            await ExpectAsync(caller, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
-            Assert.Equal(1, acknowledgement.InsertsBeforeFailedCommit);
-            Assert.Equal(1, acknowledgement.Writes.Attempts);
-            Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
-            Assert.Null(acknowledgement.CommittedCaseId);
-            Assert.Empty(notices.Cases);
-            // The first host stays fenced. This is an explicit new request to verify that refusal.
-            await ExpectAsync(caller, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
-            Assert.Equal(1, acknowledgement.InsertsBeforeFailedCommit);
-            Assert.Equal(1, acknowledgement.Writes.Attempts);
-            Assert.Equal(1, probes.End().Count(probe => probe.Target));
+            var acknowledgement = new CommitAcknowledgementFault(afterProviderCommit: false);
+            await using (var uncertain = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices, acknowledgement))
+            {
+                using var caller = uncertain.GetTestClient();
+                clock.BeforeHandover = true;
+                using (var before = await GetAsync(caller, worker, Identity(scenario.ClientId)))
+                    Assert.Equal(HttpStatusCode.OK, before.StatusCode);
+                clock.BeforeHandover = false;
+                probes.Begin(owner);
+                await ExpectAsync(caller, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+                Assert.Equal(1, acknowledgement.InsertsBeforeFailedCommit);
+                Assert.Equal(1, acknowledgement.Writes.Attempts);
+                Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
+                Assert.Null(acknowledgement.CommittedCaseId);
+                Assert.Empty(notices.Cases);
+                // The first host stays fenced. This is an explicit new request to verify that refusal.
+                await ExpectAsync(caller, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+                Assert.Equal(1, acknowledgement.InsertsBeforeFailedCommit);
+                Assert.Equal(1, acknowledgement.Writes.Attempts);
+                Assert.Equal(1, probes.End().Count(probe => probe.Target));
+            }
+
+            // A fresh host and independently authenticated request follow the durable rollback readback.
+            owner = await auth.SignInAsync("owner");
         }
 
-        // A fresh host and independently authenticated request follow the durable rollback readback.
-        owner = await auth.SignInAsync("owner");
-        var lostAcknowledgement = new CommitAcknowledgementFault(afterProviderCommit: true);
+        var lostAcknowledgement = loseAcknowledgement ? new CommitAcknowledgementFault(afterProviderCommit: true) : null;
         await using var app = await StartClientAsync(database, auth, scenario.ClientId, clock, probes, notices, lostAcknowledgement);
         using var http = app.GetTestClient();
         await ExpectAsync(http, worker, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.Forbidden);
@@ -126,6 +138,68 @@ public sealed class UtcAssignmentPilotHttpTests
         clock.BeforeHandover = false;
         Assert.Equal(initial, await ReadTimelineAsync(database, scenario.ClientId));
         Assert.Empty(notices.Cases);
+
+        if (lostAcknowledgement is null)
+        {
+            probes.Begin(owner);
+            using var first = Request(owner, scenario.ClientId, auth.Membership("successor"));
+            using var second = Request(owner, scenario.ClientId, auth.Membership("successor"));
+            var responses = await Task.WhenAll(http.SendAsync(first), http.SendAsync(second));
+            try
+            {
+                Assert.Equal(new[] { HttpStatusCode.Created, HttpStatusCode.Conflict },
+                    responses.Select(response => response.StatusCode).OrderBy(status => (int)status));
+            }
+            finally
+            {
+                foreach (var response in responses) response.Dispose();
+            }
+            var confirmedHistory = await ReadTimelineAsync(database, scenario.ClientId);
+            Assert.Equal(2, confirmedHistory.Length);
+            Assert.Equal(initial[0], confirmedHistory[0]);
+            Assert.Equal(scenario.SuccessorWorkerId, confirmedHistory[1].Worker);
+            Assert.Equal(initial[0].End, confirmedHistory[1].Start);
+            Assert.Equal(DateTime.SpecifyKind(confirmedHistory[1].Start.UtcDateTime, DateTimeKind.Unspecified), confirmedHistory[1].LegacyStart);
+            Assert.Equal((short)1, confirmedHistory[1].StartProvenance);
+            Assert.Equal((short)2, confirmedHistory[1].EndProvenance);
+            Assert.Null(confirmedHistory[1].End);
+            Assert.Null(confirmedHistory[1].LegacyEnd);
+            Assert.Equal(confirmedHistory[1].Id, Assert.Single(notices.Cases));
+
+            var confirmedAuthority = probes.End();
+            Assert.Equal(2, confirmedAuthority.Count(probe => !probe.Target && probe.Status == HttpStatusCode.OK));
+            Assert.Equal(2, confirmedAuthority.Count(probe => probe.Target && probe.Status == HttpStatusCode.NoContent));
+            Assert.All(confirmedAuthority, probe => Assert.True(probe.OriginalBearer));
+
+            using var current = await GetAsync(http, successor, MyClients);
+            Assert.Equal(HttpStatusCode.OK, current.StatusCode);
+            using var currentPayload = JsonDocument.Parse(await current.Content.ReadAsStringAsync());
+            Assert.Equal(scenario.ClientId, Assert.Single(currentPayload.RootElement.GetProperty("items").EnumerateArray())
+                .GetProperty("beneficiaryId").GetInt32());
+            using var former = await GetAsync(http, worker, MyClients);
+            Assert.Equal(HttpStatusCode.OK, former.StatusCode);
+            using var formerPayload = JsonDocument.Parse(await former.Content.ReadAsStringAsync());
+            Assert.Empty(formerPayload.RootElement.GetProperty("items").EnumerateArray());
+            using (var actualIdentity = await GetAsync(http, successor, Identity(scenario.ClientId)))
+            {
+                Assert.Equal(HttpStatusCode.OK, actualIdentity.StatusCode);
+                using var payload = JsonDocument.Parse(await actualIdentity.Content.ReadAsStringAsync());
+                Assert.Equal(scenario.ClientId, payload.RootElement.GetProperty("beneficiaryId").GetInt32());
+            }
+            using (var previousIdentity = await GetAsync(http, worker, Identity(scenario.ClientId)))
+                Assert.Equal(HttpStatusCode.NotFound, previousIdentity.StatusCode);
+            using (var absentIdentity = await GetAsync(http, successor, Identity(int.MaxValue)))
+                Assert.Equal(HttpStatusCode.NotFound, absentIdentity.StatusCode);
+            using var legacy = await GetAsync(http, owner, $"/api/clients/{scenario.ClientId}");
+            Assert.Equal(HttpStatusCode.NotFound, legacy.StatusCode);
+            Assert.True(legacy.Headers.CacheControl?.NoStore);
+
+            await auth.StopAsync();
+            await ExpectAsync(http, owner, scenario.ClientId, auth.Membership("successor"), HttpStatusCode.ServiceUnavailable);
+            Assert.Equal(confirmedHistory, await ReadTimelineAsync(database, scenario.ClientId));
+            Assert.Single(notices.Cases);
+            return;
+        }
 
         probes.Begin(owner);
         using var append = Request(owner, scenario.ClientId, auth.Membership("successor"));
