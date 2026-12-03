@@ -33,15 +33,17 @@ using Zeka.Extensions.MultiTenancy.AspNetCore;
 namespace Infrastructure.IntegrationTests;
 
 [Trait("Evidence", "ApplicationConformance")]
-public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntimeDatabase fixture)
+public sealed partial class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntimeDatabase fixture)
     : IClassFixture<BeneficiaryCreationRuntimeDatabase>
 {
+    private BeneficiaryCreationRuntimeDatabase Fixture { get; } = fixture;
+
     [Fact]
     public async Task Restricted_creation_commits_one_client_self_assignment_and_receipt_under_current_scope()
     {
         var access = new CurrentAccess();
         var worker = await SeedWorkerAsync(access);
-        var settings = fixture.Settings(access.Organisation);
+        var settings = Fixture.Settings(access.Organisation);
         await using var app = await HostAsync(access, settings);
         using var client = app.GetTestClient();
         var key = Guid.NewGuid().ToString("D");
@@ -122,7 +124,7 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         var access = new CurrentAccess();
         await SeedWorkerAsync(access);
         var fault = new RollBackAfterReceipt();
-        await using var app = await HostAsync(access, fixture.Settings(access.Organisation), fault);
+        await using var app = await HostAsync(access, Fixture.Settings(access.Organisation), fault);
         using var client = app.GetTestClient();
         var key = Guid.NewGuid().ToString("D");
 
@@ -153,7 +155,7 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         var foreign = new CurrentAccess();
         await SeedWorkerAsync(approved);
         await SeedWorkerAsync(foreign);
-        var settings = fixture.Settings(approved.Organisation);
+        var settings = Fixture.Settings(approved.Organisation);
         await using var approvedHost = await HostAsync(approved, settings);
         await using var foreignHost = await HostAsync(foreign, settings);
         await using var absentHost = await HostAsync(approved, new Dictionary<string, string?>());
@@ -198,7 +200,7 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
     public async Task Creation_metadata_reads_reject_framed_request_bodies(string route, bool chunked)
     {
         var access = new CurrentAccess();
-        await using var app = await HostAsync(access, fixture.Settings(access.Organisation));
+        await using var app = await HostAsync(access, Fixture.Settings(access.Organisation));
         using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/clients/{route}");
         request.Headers.Add("X-Test-User", access.Subject.ToString("D"));
         request.Headers.Add("X-Organisation-Id", access.Organisation.ToString("D"));
@@ -220,7 +222,7 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         builder.WebHost.UseTestServer();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["ConnectionStrings:ClientApiConnection"] = fixture.Database.RuntimeConnectionString,
+            ["ConnectionStrings:ClientApiConnection"] = Fixture.Database.RuntimeConnectionString,
             ["FileServerPath"] = Path.GetTempPath()
         });
         builder.Configuration.AddInMemoryCollection(settings);
@@ -245,7 +247,7 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
 
     private async Task<int> SeedWorkerAsync(CurrentAccess access)
     {
-        await using var connection = new NpgsqlConnection(fixture.Database.AdministratorConnectionString);
+        await using var connection = new NpgsqlConnection(Fixture.Database.AdministratorConnectionString);
         await connection.OpenAsync();
         await using var tx = await connection.BeginTransactionAsync();
         await SelectOrganisationAsync(tx, access.Organisation);
@@ -263,7 +265,7 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
 
     private async Task<NpgsqlConnection> OpenRestrictedAsync()
     {
-        var options = new NpgsqlConnectionStringBuilder(fixture.Database.RuntimeConnectionString) { Pooling = false };
+        var options = new NpgsqlConnectionStringBuilder(Fixture.Database.RuntimeConnectionString) { Pooling = false };
         var connection = new NpgsqlConnection(options.ConnectionString);
         try
         {
@@ -323,17 +325,25 @@ public sealed class BeneficiaryCreationPostgreSqlTests(BeneficiaryCreationRuntim
         return id;
     }
 
-    private sealed class CurrentAccess : ICurrentTenantAccess
+    private sealed class CurrentAccess(Func<bool>? isRevoked = null) : ICurrentTenantAccess
     {
+        private int observations;
+
+        public int Observations => Volatile.Read(ref observations);
+
         public Guid Organisation { get; } = Guid.NewGuid();
         public Guid Membership { get; } = Guid.NewGuid();
         public Guid Subject { get; } = Guid.NewGuid();
 
-        public Task<TenantAccessDecision> ResolveAsync(string subject, Guid selected, CancellationToken token) =>
-            Task.FromResult(subject == Subject.ToString("D") && selected == Organisation
+        public Task<TenantAccessDecision> ResolveAsync(string subject, Guid selected, CancellationToken token)
+        {
+            Interlocked.Increment(ref observations);
+            return Task.FromResult(subject == Subject.ToString("D") && selected == Organisation
+                && isRevoked?.Invoke() != true
                 ? new TenantAccessDecision(TenantAccessOutcome.Authorized,
                     new(Organisation, Membership, ["Clients.Create", "Clients.ViewAssigned"], "test", DateTimeOffset.UtcNow))
                 : new TenantAccessDecision(TenantAccessOutcome.Denied));
+        }
     }
 
     private sealed class HeaderAuthentication(IOptionsMonitor<AuthenticationSchemeOptions> options,
