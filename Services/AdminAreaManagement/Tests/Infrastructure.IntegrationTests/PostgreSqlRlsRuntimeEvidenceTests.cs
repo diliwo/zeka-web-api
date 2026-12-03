@@ -1345,6 +1345,40 @@ public sealed class PostgreSqlRlsRuntimeEvidenceTests(PostgreSqlRlsRuntimeDataba
     }
 
     [Fact]
+    public async Task Non_retrying_executor_preserves_the_original_failure_and_rolls_back_without_replay()
+    {
+        var organisation = Guid.NewGuid();
+        await using var provider = CreateRuntimeProvider(database.SingleConnectionRuntimeString);
+        await using var scope = provider.CreateAsyncScope();
+        EstablishTenant(scope, organisation);
+        var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var executor = scope.ServiceProvider.GetRequiredService<ITenantTransactionExecutor>();
+        var closureGate = scope.ServiceProvider.GetRequiredService<IAdminAreaClosureGate>();
+        var failure = new NpgsqlException("Synthetic transient failure.", new TimeoutException());
+        Assert.True(failure.IsTransient);
+        var invocations = 0;
+
+        var observed = await Assert.ThrowsAsync<NpgsqlException>(() => executor.ExecuteOnceAsync<int>(async token =>
+        {
+            invocations++;
+            await closureGate.DemandOrdinaryAccessAsync(token);
+            context.Add(new Team("Non-replaying attempt", "ONCE"));
+            Assert.Equal(1, await context.SaveChangesAsync(token));
+            throw failure;
+        }, default));
+
+        Assert.Same(failure, observed);
+        Assert.Equal(1, invocations);
+
+        await using var verification = provider.CreateAsyncScope();
+        EstablishTenant(verification, organisation);
+        var verificationContext = verification.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var verificationExecutor = verification.ServiceProvider.GetRequiredService<ITenantTransactionExecutor>();
+        var rows = await verificationExecutor.ExecuteAsync(token => verificationContext.Teams.CountAsync(token), default);
+        Assert.Equal(0, rows);
+    }
+
+    [Fact]
     public async Task Catalog_verifier_fails_closed_for_each_managed_drift_category()
     {
         var policy = "rls_teams_organisation";
