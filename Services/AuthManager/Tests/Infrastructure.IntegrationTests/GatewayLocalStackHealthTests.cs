@@ -516,15 +516,40 @@ public sealed class GatewayBeneficiaryTransportTests : GatewayTransportFixture
     public async Task Client_routes_use_separate_strict_https_and_forward_only_the_selected_authority()
     {
         await using var host = await StartAsync(configure: ConfigureClientTarget);
-        var routes = host.Routes.Routes.Where(route => route.Key?.StartsWith("GatewayClientTransport:") == true).ToArray();
-        Assert.Equal(4, routes.Length);
-        Assert.Equal(4, routes.Select(route => route.Key).Distinct().Count());
+        const string prefix = "GatewayClientTransport:";
+        var routes = host.Routes.Routes.Where(route => route.Key?.StartsWith(prefix, StringComparison.Ordinal) == true).ToArray();
+        Assert.Equal(8, routes.Length);
+        Assert.Equal(8, routes.Select(route => route.Key).Distinct().Count());
+        var expectedRoutes = new (string Key, string Method, string Upstream, string Downstream)[]
+        {
+            ("POST", "POST", "/api/v1/beneficiaries/lookup", "/api/v1/beneficiaries/lookup"),
+            ("GET", "GET", "/api/v1/beneficiaries/{beneficiaryId}/identity",
+                "/api/v1/beneficiaries/{beneficiaryId}/identity"),
+            ("MyClientsPage", "GET", "/api/v1/beneficiaries/my-clients/pages/{page}",
+                "/api/v1/beneficiaries/my-clients/pages/{page}"),
+            ("MyClientContacts", "GET", "/api/v1/beneficiaries/my-clients/{beneficiaryId}/contacts",
+                "/api/v1/beneficiaries/my-clients/{beneficiaryId}/contacts"),
+            ("BeneficiaryCaseHistory", "GET", "/api/v1/beneficiaries/{beneficiaryId}/case-history",
+                "/api/v1/beneficiaries/{beneficiaryId}/case-history"),
+            ("CreateBeneficiary", "POST", "/api/v1/beneficiaries/create", "/api/clients"),
+            ("CreateBeneficiaryEligibility", "GET", "/api/v1/beneficiaries/creation-eligibility",
+                "/api/clients/creation-eligibility"),
+            ("CreateBeneficiaryReceipt", "GET", "/api/v1/beneficiaries/creation-receipt",
+                "/api/clients/creation-receipt")
+        };
+        Assert.Equal(expectedRoutes, routes.Select(route => (
+            route.Key![prefix.Length..], Assert.Single(route.UpstreamHttpMethod),
+            route.UpstreamPathTemplate, route.DownstreamPathTemplate)));
         Assert.All(routes, route =>
         {
             Assert.Equal("https", route.DownstreamScheme);
             Assert.Equal("client.example.invalid", Assert.Single(route.DownstreamHostAndPorts).Host);
             Assert.Equal(9443, route.DownstreamHostAndPorts[0].Port);
-            Assert.Equal(route.UpstreamPathTemplate, route.DownstreamPathTemplate);
+            if (route.UpstreamPathTemplate is not ("/api/v1/beneficiaries/create"
+                or "/api/v1/beneficiaries/creation-eligibility" or "/api/v1/beneficiaries/creation-receipt"))
+            {
+                Assert.Equal(route.UpstreamPathTemplate, route.DownstreamPathTemplate);
+            }
             Assert.True(route.RouteIsCaseSensitive);
             Assert.False(route.DangerousAcceptAnyServerCertificateValidator);
             Assert.Equal(0, route.FileCacheOptions.TtlSeconds);
@@ -545,16 +570,16 @@ public sealed class GatewayBeneficiaryTransportTests : GatewayTransportFixture
             route => Assert.Equal("auth.example.invalid", Assert.Single(route.DownstreamHostAndPorts).Host));
         await AssertHealthAsync(host.Http, "/health/ready", HttpStatusCode.OK);
 
-        foreach (var (method, path) in new[]
+        foreach (var (key, method, upstream, _) in expectedRoutes)
         {
-            (HttpMethod.Post, "/api/v1/beneficiaries/lookup"),
-            (HttpMethod.Get, "/api/v1/beneficiaries/42/identity"),
-            (HttpMethod.Get, "/api/v1/beneficiaries/my-clients/pages/1"),
-            (HttpMethod.Get, "/api/v1/beneficiaries/my-clients/42/contacts")
-        })
-        {
+            var path = upstream.Replace("{beneficiaryId}", "42", StringComparison.Ordinal)
+                .Replace("{page}", "1", StringComparison.Ordinal);
             var organisation = Guid.NewGuid().ToString("D");
-            using var request = ClientRequest(method, path, organisation);
+            using var request = ClientRequest(new HttpMethod(method), path, organisation);
+            if (key == "CreateBeneficiary") request.Headers.Add("Origin", Origin);
+            var idempotencyKey = key is "CreateBeneficiary" or "CreateBeneficiaryReceipt"
+                ? Guid.NewGuid().ToString("D") : string.Empty;
+            if (idempotencyKey.Length != 0) request.Headers.Add("Idempotency-Key", idempotencyKey);
             Assert.True(request.Headers.TryAddWithoutValidation("Cookie", "fixture=" + Guid.NewGuid().ToString("N")));
             using var response = await host.Https.SendAsync(request);
             Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
@@ -563,6 +588,7 @@ public sealed class GatewayBeneficiaryTransportTests : GatewayTransportFixture
             Assert.Equal(path, received.Path);
             Assert.Equal(request.Headers.Authorization!.ToString(), received.Authorization);
             Assert.Equal(organisation, received.Organisation);
+            Assert.Equal(idempotencyKey, received.IdempotencyKey);
             Assert.Empty(received.Cookie);
             Assert.Empty(received.ForwardedFor);
         }
@@ -744,7 +770,7 @@ public abstract class GatewayTransportFixture
             if (throwAtDestination) throw new InvalidOperationException("private destination details");
             received.Add(new Received(context.Request.Path.Value!, context.Request.Headers["X-Forwarded-For"].ToString(),
                 context.Request.Headers.Authorization.ToString(), context.Request.Headers["X-Organisation-Id"].ToString(),
-                context.Request.Headers.Cookie.ToString()));
+                context.Request.Headers.Cookie.ToString(), context.Request.Headers["Idempotency-Key"].ToString()));
             context.Response.StatusCode = StatusCodes.Status204NoContent;
             return Task.CompletedTask;
         });
@@ -843,7 +869,8 @@ public abstract class GatewayTransportFixture
         return values;
     }
 
-    protected sealed record Received(string Path, string ForwardedFor, string Authorization, string Organisation, string Cookie);
+    protected sealed record Received(string Path, string ForwardedFor, string Authorization, string Organisation,
+        string Cookie, string IdempotencyKey);
 
     protected sealed record Host(WebApplication App, FileConfiguration Routes, List<Received> Received,
         Certificates Certificates, HttpClient Http, HttpClient Https) : IAsyncDisposable

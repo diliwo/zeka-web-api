@@ -35,6 +35,59 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
 {
     private static int sequence = 9100;
 
+    [Fact]
+    public async Task Case_worker_status_requires_active_tenant_membership_and_exact_local_projection()
+    {
+        var access = new Access(assignedOnly: false) { Permissions = ["Clients.ManageAssignments"] };
+        var worker = Guid.NewGuid();
+        var foreignOrganisation = Guid.NewGuid();
+        var foreignWorker = Guid.NewGuid();
+        var unlinkedWorker = Guid.NewGuid();
+        await Seed(foreignOrganisation, foreignWorker);
+        var memberships = new ActiveTestStaffMembership(access.Organisation, worker);
+        await using var app = await Host(access, staffMemberships: memberships);
+        using var caller = Client(app, access.Organisation);
+        using var foreignCaller = Client(app, foreignOrganisation);
+
+        foreach (var (target, version) in new[] { (Guid.Empty, "1"), (worker, "bad"), (worker, "0"), (worker, "01") })
+            await CheckStatus(caller, target, version, HttpStatusCode.BadRequest);
+        Assert.Empty(memberships.Observations);
+
+        await CheckStatus(caller, worker, "1", HttpStatusCode.OK, "pendingProjection");
+        await Seed(access.Organisation, worker);
+        await CheckStatus(caller, worker, "1", HttpStatusCode.OK, "active");
+        await CheckStatus(caller, worker, "2", HttpStatusCode.OK, "pendingProjection");
+
+        await CheckStatus(caller, foreignWorker, "1", HttpStatusCode.Forbidden);
+        await CheckStatus(caller, unlinkedWorker, "1", HttpStatusCode.Forbidden);
+        await CheckStatus(foreignCaller, worker, "1", HttpStatusCode.Forbidden);
+        access.Permissions = [];
+        await CheckStatus(caller, worker, "1", HttpStatusCode.Forbidden);
+
+        Assert.Equal(new[]
+        {
+            (access.Organisation, worker, true),
+            (access.Organisation, worker, true),
+            (access.Organisation, worker, true),
+            (access.Organisation, foreignWorker, true),
+            (access.Organisation, unlinkedWorker, true)
+        }, memberships.Observations);
+
+        static async Task CheckStatus(HttpClient caller, Guid target, string version, HttpStatusCode expected,
+            string? expectedState = null)
+        {
+            using var response = await caller.GetAsync($"/api/v1/case-workers/{target:D}/activation/{version}");
+            Assert.Equal(expected, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            if (expectedState is null) return;
+
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var field = Assert.Single(json.RootElement.EnumerateObject().ToArray());
+            Assert.Equal("status", field.Name);
+            Assert.Equal(expectedState, field.Value.GetString());
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -51,9 +104,9 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
         Assert.Equal(id, json.RootElement.GetProperty("clientId").GetInt32());
         Assert.Equal("Synthetic", json.RootElement.GetProperty("firstName").GetString());
         Assert.Equal("Test street", json.RootElement.GetProperty("address").GetProperty("street").GetString());
-        // Snapshot of the existing successful wire shape, including unchanged legacy fields.
-        var expected = new[] { "clientId", "referenceNumber", "civilStatus", "firstName", "lastName",
-            "gender", "birthDate", "placeOfBirth", "nationality", "niss", "email", "phone", "mobilePhone",
+        // The existing dossier shape retains its supported fields and omits the two retired identifiers.
+        var expected = new[] { "clientId", "civilStatus", "firstName", "lastName",
+            "gender", "birthDate", "placeOfBirth", "nationality", "email", "phone", "mobilePhone",
             "supportStaffMemberName", "supportStaffMemberService", "supportStartDate", "supportEndDate",
             "nativeLanguage", "contactLanguage", "address", "age", "socialWorkerName", "supports",
             "lastTrainingName", "lastTrainingNote", "lastTrainingResult", "lastTrainingStartDate",
@@ -155,7 +208,8 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
     }
 
     private async Task<WebApplication> Host(Access access, ILoggerProvider? logs = null,
-        IReadOnlyDictionary<string, string?>? settings = null, TimeProvider? clock = null)
+        IReadOnlyDictionary<string, string?>? settings = null, TimeProvider? clock = null,
+        IStaffMembershipLink? staffMemberships = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
         builder.Logging.ClearProviders();
@@ -177,6 +231,8 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
         builder.Services.RemoveAll<IHostedService>();
         builder.Services.RemoveAll<ICurrentTenantAccess>();
         builder.Services.AddSingleton<ICurrentTenantAccess>(access);
+        if (staffMemberships is not null)
+            builder.Services.Replace(ServiceDescriptor.Singleton<IStaffMembershipLink>(staffMemberships));
         builder.Services.AddAuthentication(TestAuthentication.SchemeName)
             .AddScheme<AuthenticationSchemeOptions, TestAuthentication>(TestAuthentication.SchemeName, _ => { });
         builder.Services.AddAuthorization();
@@ -245,6 +301,19 @@ public sealed partial class DossierLookupHttpTests(PostgreSqlClientRuntimeDataba
                 ? TenantAccessOutcome.Denied : Outcome;
             return Task.FromResult(new TenantAccessDecision(outcome, outcome == TenantAccessOutcome.Authorized
                 ? new(Organisation, Membership, Permissions, "test", DateTimeOffset.UtcNow) : null));
+        }
+    }
+
+    private sealed class ActiveTestStaffMembership(Guid organisation, Guid worker) : IStaffMembershipLink
+    {
+        public List<(Guid Organisation, Guid Membership, bool RequireActive)> Observations { get; } = [];
+
+        public Task<bool> VerifyAsync(Guid organisationId, Guid membershipId, bool requireActive,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Observations.Add((organisationId, membershipId, requireActive));
+            return Task.FromResult(requireActive && organisationId == organisation && membershipId == worker);
         }
     }
 

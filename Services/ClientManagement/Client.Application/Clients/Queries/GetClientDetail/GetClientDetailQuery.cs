@@ -37,11 +37,15 @@ namespace ClientManagement.Application.Clients.Queries.GetClientDetail
                     select new ClientDto
                     {
                         ClientId = client.Id,
-                        ReferenceNumber = client.ReferenceNumber!,
-                        CivilStatus = (int)client.CivilStatus,
+                        CivilStatus = (int?)client.CivilStatus,
                         FirstName = client.FirstName,
                         LastName = client.LastName,
-                        Gender = (int)client.Gender,
+                        Gender = (int?)client.Gender,
+                        GenderIdentity = client.GenderIdentity,
+                        Pronouns = client.Pronouns,
+                        AddressBox = client.AddressBox,
+                        EmailAddresses = client.EmailAddresses,
+                        PhoneNumbers = client.PhoneNumbers,
                         BirthDate = client.BirthDate,
                         PlaceOfBirth = client.PlaceOfBirth,
                         Nationality = client.Nationality,
@@ -58,8 +62,12 @@ namespace ClientManagement.Application.Clients.Queries.GetClientDetail
                                 .Select(support => "(" + support.SocialWorker.TeamAcronym + ")")
                                 .Last()
                             : string.Empty,
-                        SupportStartDate = supports.OrderBy(support => support.Created).First().StartDate,
-                        SupportEndDate = supports.OrderBy(support => support.Created).Last().EndDate,
+                        SupportStartDate = supports.OrderBy(support => support.Created)
+                            .Select(support => (DateTime?)support.StartDate).FirstOrDefault(),
+                        SupportStartedAtUtc = supports.OrderBy(support => support.Created)
+                            .Select(support => support.StartedAtUtc).FirstOrDefault(),
+                        SupportEndDate = supports.OrderByDescending(support => support.Created)
+                            .Select(support => support.EndDate).FirstOrDefault(),
                         NativeLanguage = client.NativeLanguage!.SpokenLanguage,
                         ContactLanguage = client.ContactLanguage!.SpokenLanguage,
                         Address = addressNumber == null && addressStreet == null && addressPostalCode == null
@@ -67,11 +75,16 @@ namespace ClientManagement.Application.Clients.Queries.GetClientDetail
                             ? null!
                             : new Address(addressNumber!, addressStreet!, addressPostalCode!, addressCity!, addressCountry!),
                         SocialWorkerName = client.SocialWorkerName,
-                        LastTrainingName = trainings.OrderBy(training => training.Created).Last().Training.Name,
-                        LastTrainingNote = trainings.OrderBy(training => training.Created).Last().Note,
-                        LastTrainingResult = (int)trainings.OrderBy(training => training.Created).Last().Result,
-                        LastTrainingStartDate = trainings.OrderBy(training => training.Created).Last().StartDate,
-                        LastTrainingEndDate = trainings.OrderBy(training => training.Created).Last().EnDate
+                        LastTrainingName = trainings.OrderByDescending(training => training.Created)
+                            .Select(training => training.Training.Name).FirstOrDefault(),
+                        LastTrainingNote = trainings.OrderByDescending(training => training.Created)
+                            .Select(training => training.Note).FirstOrDefault(),
+                        LastTrainingResult = trainings.OrderByDescending(training => training.Created)
+                            .Select(training => (int?)training.Result).FirstOrDefault(),
+                        LastTrainingStartDate = trainings.OrderByDescending(training => training.Created)
+                            .Select(training => (DateTime?)training.StartDate).FirstOrDefault(),
+                        LastTrainingEndDate = trainings.OrderByDescending(training => training.Created)
+                            .Select(training => (DateTime?)training.EnDate).FirstOrDefault()
                     };
 
                 return await details.SingleOrDefaultAsync(cancellationToken);

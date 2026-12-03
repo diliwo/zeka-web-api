@@ -6,7 +6,6 @@ using ClientManagement.Application.Common.Exceptions;
 using ClientManagement.Application.Supports.Commands.UpsertSupport;
 using ClientManagement.Application.Supports.Commands.CloseTrack;
 using ClientManagement.Application.Supports.Commands.DeleteSupport;
-using ClientManagement.Application.Supports.Commands.SendReferentChangedNotification;
 using ClientManagement.Core.Entities;
 using ClientManagement.Core.Interfaces;
 using ClientManagement.Infrastructure.Persistence;
@@ -1174,9 +1173,7 @@ public sealed class Issue76ActionWriteTests(PostgreSqlClientRuntimeDatabase data
         }
         if (notificationProbe is not null)
         {
-            services.AddSingleton(notificationProbe);
-            services.AddSingleton<INotificationHandler<SendSocialWorkerChangedNotificationCommand>>(
-                notificationProbe);
+            services.Replace(ServiceDescriptor.Singleton<INotificationPublisher>(notificationProbe));
         }
         return services.BuildServiceProvider();
     }
@@ -1348,11 +1345,16 @@ public sealed class Issue76ActionWriteTests(PostgreSqlClientRuntimeDatabase data
             scope is null ? throw new NotSupportedException() : work(token);
     }
 
-    private sealed class NotificationProbe : INotificationHandler<SendSocialWorkerChangedNotificationCommand>
+    private sealed class NotificationProbe : INotificationPublisher
     {
+        private readonly MediatR.NotificationPublishers.ForeachAwaitPublisher publisher = new();
         public int Count { get; private set; }
-        public Task Handle(SendSocialWorkerChangedNotificationCommand notification,
+
+        public Task Publish(IEnumerable<NotificationHandlerExecutor> handlers, INotification notification,
             CancellationToken cancellationToken)
-        { Count++; return Task.CompletedTask; }
+        {
+            Count++;
+            return publisher.Publish(handlers, notification, cancellationToken);
+        }
     }
 }

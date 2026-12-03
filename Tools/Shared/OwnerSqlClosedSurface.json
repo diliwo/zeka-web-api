@@ -82,20 +82,8 @@
       "sha256": "16ca48434d8f481696da659710f8202a36f1a044debd544a12d5b133dc49965c",
       "classification": "reviewed-orchestration-support"
     },
-    "Tools/Zeka.AuthOwnerProvision/Prepare-OwnerHelperBuildContext.ps1": {
-      "sha256": "9fbb15ad83f951a0d446a0e650af5ad4dfa64e9b8f400fc6badd28b4b5d97155",
-      "classification": "reviewed-orchestration-support"
-    },
-    "Tools/Zeka.DbMigrate/AuthOnboarding/onboarding-grants.sql": {
-      "sha256": "b897bc6e7f933a538142696b81644d91c4d9439cb5ee7db1933106c52b9ac841",
-      "classification": "reviewed-orchestration-support"
-    },
-    "Tools/Zeka.DbMigrate/AuthOnboarding/onboarding-migration.sql": {
-      "sha256": "b68a058177c27b67e22c81e11cf6ec3c0eedbe69833937b534057bc2af7075e2",
-      "classification": "reviewed-orchestration-support"
-    },
-    "Tools/Zeka.DbMigrate/AuthOnboarding/organisation-owner-index-migration.sql": {
-      "sha256": "8b2b5ad1ac51c7d0038e127b75791324c11bf4a76c699524b31feee084249400",
+    "Deployments/local-stack/beneficiary-creation/New-BeneficiaryCreationSettings.ps1": {
+      "sha256": "1f76f05e5c91109e151b031e430e5e6864396089ab6a7d10c45e74300d43efb3",
       "classification": "reviewed-orchestration-support"
     },
     "Deployments/local-stack/beneficiary-lookup/Configure-BeneficiaryLookupApplications.ps1": {
@@ -149,6 +137,22 @@
     "Deployments/local-stack/my-clients/seed-client-assignments.sql": {
       "sha256": "646fa22e5e9debc05fd4c83d09198e11a07dc6acaa27422b621b782620927275",
       "classification": "separate-lifecycle-fixture-sql"
+    },
+    "Tools/Zeka.AuthOwnerProvision/Prepare-OwnerHelperBuildContext.ps1": {
+      "sha256": "9fbb15ad83f951a0d446a0e650af5ad4dfa64e9b8f400fc6badd28b4b5d97155",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Tools/Zeka.DbMigrate/AuthOnboarding/onboarding-grants.sql": {
+      "sha256": "b897bc6e7f933a538142696b81644d91c4d9439cb5ee7db1933106c52b9ac841",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Tools/Zeka.DbMigrate/AuthOnboarding/onboarding-migration.sql": {
+      "sha256": "b68a058177c27b67e22c81e11cf6ec3c0eedbe69833937b534057bc2af7075e2",
+      "classification": "reviewed-orchestration-support"
+    },
+    "Tools/Zeka.DbMigrate/AuthOnboarding/organisation-owner-index-migration.sql": {
+      "sha256": "8b2b5ad1ac51c7d0038e127b75791324c11bf4a76c699524b31feee084249400",
+      "classification": "reviewed-orchestration-support"
     }
   }
 }

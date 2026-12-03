@@ -11,9 +11,10 @@ public sealed class TenantDatabase : IAsyncLifetime
 {
     private readonly PostgreSqlContainer postgres = CreatePostgreSqlFixture();
 
-    internal static PostgreSqlContainer CreatePostgreSqlFixture()
+    internal static PostgreSqlContainer CreatePostgreSqlFixture(string? databaseName = null)
     {
         var builder = new PostgreSqlBuilder("postgres:17-alpine");
+        if (databaseName is not null) builder = builder.WithDatabase(databaseName);
         if (OperatingSystem.IsWindows())
         {
             // Each fixture disposes its own container. A private session avoids starting the shared port-publishing reaper.

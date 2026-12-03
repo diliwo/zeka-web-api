@@ -45,6 +45,10 @@ public static class DependencyInjection
         services.AddScoped<ITenantTransactionExecutor>(sp => sp.GetRequiredService<TenantTransactionExecutor>());
         services.AddScoped<IMyClientsReadSnapshot>(sp => sp.GetRequiredService<TenantTransactionExecutor>());
         services.AddSingleton(MyClientsSyntheticScope.Read(configuration));
+        services.AddSingleton<BeneficiaryCreationSyntheticScope>();
+        services.AddScoped<BeneficiaryCreationStore>();
+        services.AddScoped<ClientManagement.Application.BeneficiaryCreation.IBeneficiaryCreationStore>(sp =>
+            sp.GetRequiredService<BeneficiaryCreationStore>());
         services.AddScoped<IMyClientsAssignmentReads, MyClientsAssignmentReads>();
         services.TryAddScoped<PostCommitNotifications>();
         services.AddScoped<IClientParentLock, ClientParentLock>();

@@ -1,7 +1,7 @@
 using ClientManagement.Application.Common.Authorization;
 using ClientManagement.Application.Common.Behaviours;
 using ClientManagement.Application.ActionWrites;
-using ClientManagement.Application.Clients.Commands.AddClient;
+using ClientManagement.Application.Clients.Commands.UpdateNativeLanguage;
 using ClientManagement.Application.AssessmentDocument.Commands.GenerateAssessmentDocumentCommand;
 using MediatR;
 using Zeka.Extensions.MultiTenancy.Abstractions;
@@ -14,9 +14,9 @@ public sealed class ClosureGateRoutingTests
     public async Task Organisation_owned_commands_use_the_ordinary_activity_transaction_path()
     {
         var executor = new RecordingExecutor();
-        var behavior = Behavior<AddClientCommand, int>(executor);
+        var behavior = Behavior<UpdateNativeLanguageCommand, int>(executor);
 
-        await behavior.Handle(new AddClientCommand(), () => Task.FromResult(1), default);
+        await behavior.Handle(new UpdateNativeLanguageCommand(), () => Task.FromResult(1), default);
 
         Assert.Equal(ActivityPath.Ordinary, executor.Path);
     }
@@ -34,7 +34,7 @@ public sealed class ClosureGateRoutingTests
     [Fact]
     public void Every_application_command_handler_has_an_explicit_activity_classification()
     {
-        var discovered = typeof(AddClientCommand).Assembly.GetTypes()
+        var discovered = typeof(UpdateNativeLanguageCommand).Assembly.GetTypes()
             .Where(type => !type.IsAbstract)
             .SelectMany(type => type.GetInterfaces())
             .Where(contract => contract.IsGenericType
@@ -54,7 +54,7 @@ public sealed class ClosureGateRoutingTests
         Assert.True(unclassified.Length == 0, $"Unclassified handlers: {string.Join(", ", unclassified)}");
         Assert.True(stale.Length == 0, $"Stale classifications: {string.Join(", ", stale)}");
         Assert.Equal(ClientRequestActivity.OrdinaryOrganisationMutation,
-            ClientRequestActivityClassifier.Classify(typeof(AddClientCommand)));
+            ClientRequestActivityClassifier.Classify(typeof(UpdateNativeLanguageCommand)));
         Assert.Equal(ClientRequestActivity.Neutral,
             ClientRequestActivityClassifier.Classify(typeof(GenerateAssessmentDocumentCommand)));
     }

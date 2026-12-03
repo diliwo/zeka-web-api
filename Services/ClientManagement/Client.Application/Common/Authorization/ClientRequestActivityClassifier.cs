@@ -14,8 +14,6 @@ public static class ClientRequestActivityClassifier
         "ClientManagement.Application.Assessments.Commands.DeleteAssessment.DeleteAssessmentCommand",
         "ClientManagement.Application.Assessments.Commands.FinalizeAssessment.FinalizeAssessmentCommand",
         "ClientManagement.Application.Assessments.Commands.UpdateAssessment.UpdateAssessmentCommand",
-        "ClientManagement.Application.Clients.Commands.AddClient.AddClientCommand",
-        "ClientManagement.Application.Clients.Commands.UpSertIbisNumber.UpSertIbisNumberCommand",
         "ClientManagement.Application.Clients.Commands.UpdateClient.UpdateClientCommand",
         "ClientManagement.Application.Clients.Commands.UpdateNativeLanguage.UpdateNativeLanguageCommand",
         "ClientManagement.Application.MonitoringActions.Commands.CreateAction.CreateMonitoringActionCommand",

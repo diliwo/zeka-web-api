@@ -1,51 +1,25 @@
-using ClientManagement.Application.Clients.Commands.AddClient;
 using ClientManagement.Application.Clients.Commands.UpdateNativeLanguage;
-using ClientManagement.Application.Clients.Commands.UpSertIbisNumber;
-using ClientManagement.Application.Clients.Model;
-using ClientManagement.Core.Exceptions;
-using ClientManagement.Tests.Common;
+using ClientManagement.Application.Common.Exceptions;
 
 namespace Application.UnitTests;
 
 public sealed class NissCommandTests
 {
     [Fact]
-    public async Task Creation_rejects_noncanonical_input_before_repository_access()
+    public void Retired_NISS_commands_cannot_create_or_patch_a_client()
     {
-        var fixture = SyntheticClient.Create(SyntheticClient.Niss());
-        var request = new AddClientCommand
-        {
-            FirstName = fixture.FirstName, LastName = fixture.LastName,
-            Email = fixture.Email!.EmailAddress, Phone = fixture.Phone!.PhoneNumber,
-            MobilePhone = fixture.MobilePhone!.PhoneNumber, Ssn = " " + fixture.Ssn,
-            Address = fixture.Address!
-        };
-        var handler = new AddClientCommand.AddClientCommandHandler(null!);
-        await Assert.ThrowsAsync<InvalidNissFormatException>(() => handler.Handle(request, default));
+        var application = typeof(UpdateNativeLanguageCommand).Assembly;
+        Assert.Null(application.GetType("ClientManagement.Application.Clients.Commands.AddClient.AddClientCommand"));
+        Assert.Null(application.GetType("ClientManagement.Application.Clients.Commands.UpSertIbisNumber.UpSertIbisNumberCommand"));
     }
 
     [Fact]
     public async Task Update_lookup_rejects_noncanonical_input_before_repository_access()
     {
         var handler = new UpdateNativeLanguageCommand.UpdateNativeLanguageCommandHandler(null!);
-        await Assert.ThrowsAsync<InvalidNissFormatException>(() => handler.Handle(
-            new UpdateNativeLanguageCommand { Niss = " " + SyntheticClient.Niss(), Language = "Français" }, default));
+        Assert.Null(typeof(UpdateNativeLanguageCommand).GetProperty("Niss"));
+        await Assert.ThrowsAsync<NotFoundException>(() => handler.Handle(
+            new UpdateNativeLanguageCommand { ClientId = 0, Language = "Français" }, default));
     }
 
-    [Fact]
-    public async Task Patch_lookup_rejects_noncanonical_input_before_repository_access()
-    {
-        var handler = new UpSertIbisNumberCommand.UpSertIbisNumberCommandHandler(null!);
-        await Assert.ThrowsAsync<InvalidNissFormatException>(() => handler.Handle(
-            new UpSertIbisNumberCommand
-            {
-                Niss = " " + SyntheticClient.Niss(), PatchDoc = new EmptyPatch()
-            }, default));
-    }
-
-    private sealed class EmptyPatch : IClientPatch
-    {
-        public IEnumerable<string> ReplacementValues => Array.Empty<string>();
-        public void ApplyTo(UpdateClientDto client) { }
-    }
 }

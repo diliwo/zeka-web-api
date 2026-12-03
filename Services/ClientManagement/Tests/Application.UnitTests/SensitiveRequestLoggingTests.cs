@@ -15,7 +15,7 @@ public sealed class SensitiveRequestLoggingTests
     public async Task Request_logging_does_not_capture_niss_or_search_payloads()
     {
         var niss = SyntheticClient.Niss();
-        var update = new UpdateNativeLanguageCommand { Niss = niss, Language = "Français" };
+        var update = new UpdateNativeLanguageCommand { ClientId = 1, Language = niss };
         var search = new GetClientsBySearchTextQuery { SearchText = niss };
         var updateLog = new CapturingLogger<UpdateNativeLanguageCommand>();
         var searchLog = new CapturingLogger<GetClientsBySearchTextQuery>();
@@ -49,7 +49,7 @@ public sealed class SensitiveRequestLoggingTests
         var behaviour = new UnhandledExceptionBehaviour<UpdateNativeLanguageCommand, int>(logger);
         var failure = new InvalidOperationException(niss);
         var caught = await Assert.ThrowsAsync<InvalidOperationException>(() => behaviour.Handle(
-            new UpdateNativeLanguageCommand { Niss = niss, Language = "Français" },
+            new UpdateNativeLanguageCommand { ClientId = 1, Language = niss },
             () => Task.FromException<int>(failure), default));
         Assert.True(ReferenceEquals(failure, caught));
         logger.AssertSafe(niss);

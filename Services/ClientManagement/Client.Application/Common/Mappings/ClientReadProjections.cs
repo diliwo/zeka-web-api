@@ -17,8 +17,6 @@ internal static partial class ClientReadProjections
     [MapPropertyFromSource(nameof(QuarterlyMonitoringDto.ClientName), Use = nameof(ClientName))]
     [MapProperty("Client.LastName", nameof(QuarterlyMonitoringDto.ClientLastName))]
     [MapProperty("Client.FirstName", nameof(QuarterlyMonitoringDto.ClientFirstName))]
-    [MapProperty("Client.Ssn", nameof(QuarterlyMonitoringDto.ClientNiss))]
-    [MapProperty("Client.ReferenceNumber", nameof(QuarterlyMonitoringDto.ClientDossier))]
     [MapProperty(nameof(MonitoringReport.SocialWorkerId), nameof(QuarterlyMonitoringDto.StaffMemberId))]
     [MapPropertyFromSource(nameof(QuarterlyMonitoringDto.StaffMemberName), Use = nameof(StaffMemberName))]
     [MapProperty("SocialWorker.LastName", nameof(QuarterlyMonitoringDto.StaffMemberLastName))]
@@ -41,10 +39,12 @@ internal static partial class ClientReadProjections
     internal static IQueryable<SupportDto> ProjectSupports(this IQueryable<SocialCase> source)
     {
         var today = DateTime.Today;
+        var instantUtc = DateTime.UtcNow;
         return source.Select(s => new SupportDto
         {
             SupportId = s.Id,
             StartDate = s.StartDate,
+            StartedAtUtc = s.StartedAtUtc,
             EndDate = s.EndDate,
             ClientId = s.ClientId,
             StaffMemberInfo = s.SocialWorker.LastName + " " + s.SocialWorker.FirstName + " (" + s.SocialWorker.TeamAcronym + ")",
@@ -53,10 +53,11 @@ internal static partial class ClientReadProjections
                 ClientId = s.Client.Id,
                 EmailAddress = s.Client.Email!.EmailAddress,
                 Name = s.Client.LastName + " " + s.Client.FirstName,
-                Ssn = s.Client.Ssn,
-                Gender = s.Client.Gender == Gender.Male ? "H" : "F"
+                Gender = s.Client.GenderIdentity ?? (s.Client.Gender == null ? null : s.Client.Gender == Gender.Male ? "H" : "F")
             },
-            IsActif = !s.Softdelete && s.StartDate <= today && (s.EndDate == null || s.EndDate > today),
+            IsActif = !s.Softdelete && (s.StartedAtUtc.HasValue
+                ? s.StartedAtUtc <= instantUtc && s.EndDate == null
+                : s.StartDate <= today && (s.EndDate == null || s.EndDate > today)),
             Note = s.Note,
             ReasonOfClosure = s.ReasonOfClosure,
             HasNote = s.Note != null && s.Note.Length > 0,

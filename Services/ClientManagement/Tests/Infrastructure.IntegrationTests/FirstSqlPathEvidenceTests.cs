@@ -5,13 +5,10 @@ using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using ClientManagement.API.Services;
-using ClientManagement.Application.Clients.Commands.AddClient;
 using ClientManagement.Application.Supports.Commands.UpsertSupport;
 using ClientManagement.Application.Common.Authorization;
-using ClientManagement.Core.Enums;
 using ClientManagement.Core.Entities;
 using ClientManagement.Core.Interfaces;
-using ClientManagement.Core.ValueObjects;
 using ClientManagement.Infrastructure.Messaging;
 using ClientManagement.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Authentication;
@@ -48,8 +45,26 @@ public sealed class ClientFirstSqlPathEvidenceTests(PostgreSqlClientRuntimeDatab
     public async Task Client_http_get_and_post_prove_first_sql_order_on_restricted_runtime()
     {
         var organisation = Guid.NewGuid();
+        var membership = Guid.NewGuid();
+        var storedStart = DateTime.SpecifyKind(DateTime.Today.AddDays(-4), DateTimeKind.Unspecified);
+        var support = new SocialCase(ClientManagement.Tests.Common.SyntheticClient.Create(
+            ClientManagement.Tests.Common.SyntheticClient.Niss(sequence: 91)),
+            storedStart, NewWorker(membership), "first-sql-original");
+        await using (var connection = new NpgsqlConnection(database.AdministratorConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await SetSeedTenantAsync(connection, transaction, organisation);
+            var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options;
+            await using var seed = new ApplicationDbContext(options, TenantEnforcementTests.Scope(organisation));
+            await seed.Database.UseTransactionAsync(transaction);
+            seed.Add(support);
+            await seed.SaveChangesAsync();
+            await transaction.CommitAsync();
+        }
+
         var evidence = new TenantAttemptEvidenceCollector();
-        await using var app = await StartHttpApplicationAsync(organisation, evidence);
+        await using var app = await StartHttpApplicationAsync(organisation, evidence, membership, all: true);
         using var client = app.GetTestClient();
         SetTenantHeaders(client, organisation);
 
@@ -58,24 +73,81 @@ public sealed class ClientFirstSqlPathEvidenceTests(PostgreSqlClientRuntimeDatab
         AssertCompleteAttempts(evidence, TenantAttemptCommandCategory.EfRead, 1);
 
         evidence.Clear();
-        var post = await client.PostAsJsonAsync("/api/Clients", new AddClientCommand
+        var post = await client.PostAsJsonAsync("/api/Supports", new UpsertSupportCommand
         {
-            ReferenceNumber = "path-reference",
-            CivilStatus = CivilStatus.Single,
-            FirstName = "Synthetic",
-            LastName = "Evidence",
-            Gender = Gender.Diverse,
-            BirthDate = new DateTime(1980, 3, 15),
-            PlaceOfBirth = "Test place",
-            Nationality = "Test nationality",
-            Ssn = ClientManagement.Tests.Common.SyntheticClient.Niss(sequence: 91),
-            Email = "path@example.invalid",
-            Phone = "0123456789",
-            MobilePhone = "0123456789",
-            Address = new Address("1", "Test street", "1000", "Test city", "Test country")
+            SupportId = support.Id,
+            ClientId = support.ClientId,
+            SocialWorkerId = support.SocialWorkerId,
+            StartDate = storedStart,
+            EndDate = null,
+            Note = "first-sql-updated"
         });
         Assert.Equal(HttpStatusCode.OK, post.StatusCode);
         AssertCompleteAttempts(evidence, TenantAttemptCommandCategory.EfWrite, 1);
+    }
+
+    [Fact]
+    public async Task Beneficiary_creation_rejects_identity_overrides_and_legacy_input_before_any_SQL()
+    {
+        var organisation = Guid.NewGuid();
+        var evidence = new TenantAttemptEvidenceCollector();
+        await using var app = await StartHttpApplicationAsync(organisation, evidence);
+        using var client = app.GetTestClient();
+        SetTenantHeaders(client, organisation);
+        var key = Guid.NewGuid().ToString("D");
+
+        string[] invalidBodies =
+        [
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","socialWorkerId":1}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","creatorMembershipId":"forged"}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","organisationId":"forged"}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","teamId":1}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","startAtUtc":"2026-01-01T10:00:00Z"}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","niss":"legacy"}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","referenceNumber":"legacy"}""",
+            """{"contractVersion":1,"firstName":"Synthetic","firstName":"Duplicate","lastName":"Person"}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","dateOfBirth":"2000-01-01T10:00:00Z"}""",
+            """{"contractVersion":2,"firstName":"Synthetic","lastName":"Person"}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","phoneNumbers":["not a number"]}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","emails":["invalid email"]}""",
+            """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person","phoneNumbers":["123","234","345","456","567","678"]}"""
+        ];
+
+        foreach (var body in invalidBodies)
+        {
+            using var response = await PostAsync(body, [key]);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            var rejected = await response.Content.ReadAsStringAsync();
+            Assert.DoesNotContain("Synthetic", rejected, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("forged", rejected, StringComparison.OrdinalIgnoreCase);
+        }
+
+        const string valid = """{"contractVersion":1,"firstName":"Synthetic","lastName":"Person"}""";
+        foreach (var keys in new string[][] { [], ["invalid"], [key, Guid.NewGuid().ToString("D")] })
+        {
+            using var response = await PostAsync(valid, keys);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+        }
+        Assert.Empty(evidence.Snapshot());
+
+        client.DefaultRequestHeaders.Remove("X-Organisation-Id");
+        client.DefaultRequestHeaders.Add("X-Organisation-Id", Guid.NewGuid().ToString("D"));
+        using var foreign = await PostAsync(valid, [key]);
+        Assert.Equal(HttpStatusCode.Forbidden, foreign.StatusCode);
+        Assert.True(foreign.Headers.CacheControl?.NoStore);
+        Assert.Empty(evidence.Snapshot());
+
+        async Task<HttpResponseMessage> PostAsync(string body, string[] keys)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/clients")
+            {
+                Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+            };
+            if (keys.Length > 0) request.Headers.TryAddWithoutValidation("Idempotency-Key", keys);
+            return await client.SendAsync(request);
+        }
     }
 
     [Theory]
@@ -357,7 +429,13 @@ public sealed class PostgreSqlClientRuntimeDatabase : IAsyncLifetime
     private const string MigratorPassword = "test-migrator-password";
     private const string RuntimePassword = "test-runtime-password";
     private const string RecoveryPassword = "test-recovery-password";
-    private readonly PostgreSqlContainer postgres = TenantDatabase.CreatePostgreSqlFixture();
+    private readonly PostgreSqlContainer postgres;
+
+    public PostgreSqlClientRuntimeDatabase() : this(null) { }
+
+    internal PostgreSqlClientRuntimeDatabase(string? databaseName) =>
+        postgres = TenantDatabase.CreatePostgreSqlFixture(databaseName);
+
     public string AdministratorConnectionString => postgres.GetConnectionString();
     public string RuntimeConnectionString => Connection("zeka_client_runtime", RuntimePassword);
     public string RecoveryConnectionString =>
