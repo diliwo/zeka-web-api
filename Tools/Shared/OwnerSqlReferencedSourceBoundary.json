@@ -25,7 +25,7 @@
       "reason": "Existing AdminArea runtime context, tenant-attempt, lifecycle, export, recovery or hosted-health SQL outside the current owner tooling flow; migrator uses its separate deployment context."
     },
     "Services/AdminAreaManagement/AdminAreaManagement.Infrastructure/Persistence/TenantTransactionAttempt.cs": {
-      "sha256": "48f3960192c5a155674dc0bad34aced65ebe18d81aa8e98c2a7344f54040a836",
+      "sha256": "0e7b7e9c1af68926fdcf919e0afeb671f16b76e728923301a982812209a6d862",
       "classification": "service-runtime-only",
       "reason": "Existing AdminArea runtime context, tenant-attempt, lifecycle, export, recovery or hosted-health SQL outside the current owner tooling flow; migrator uses its separate deployment context."
     },
