@@ -1,12 +1,16 @@
 # Zeka — Agent Engineering Contract
 
-> **Owner-approved product-first model (21 November 2026).** Implement [Agentic Engineering Governance](https://github.com/diliwo/ubongo/blob/main/projects/Triptych/zeka%20saas/Docs/AI%20engineering/Agents/Governance/Agentic%20Engineering%20Governance.md). Accepted Ubongo ADRs remain authoritative. This repository instruction does not change installed capabilities, secrets, GitHub rulesets or CI enforcement.
+> **Owner-approved product-first model (21 November 2026; amended 22 December 2026).** Implement [Agentic Engineering Governance](https://github.com/diliwo/ubongo/blob/main/projects/Triptych/zeka%20saas/Docs/AI%20engineering/Agents/Governance/Agentic%20Engineering%20Governance.md). [GH-600](https://github.com/diliwo/ubongo/tree/main/diliwo-wiki/Certificates/Gh-600) is the primary reference for Zeka's agentic engineering; accepted Ubongo ADRs remain authoritative. This repository instruction does not change installed capabilities, secrets, GitHub rulesets or CI enforcement.
 
 ## Mission, authority and autonomy
 
 Deliver one **user-visible, independently testable Zeka vertical slice** per owner-authorized Linear objective (for example [ZEK-27](https://linear.app/zeka-saas/issue/ZEK-27)). Authorization covers the *whole slice*: related code, unit/integration/provider/browser tests, safe local restarts, routine non-destructive schema changes under approved roles, necessary dependency/lockfile changes, ordinary CI test/discovery updates, documentation, commits/pushes to task branches and a linked PR. No separate GitHub Issue, per-file permission, per-step approval, repeated local “go”, SHA ledger or arbitrary 10/30/45-minute budget is required by this instruction.
 
-Windows **Codex** implements and tests; **Chief** reviews the finished PR once and coordinates dependencies; **Hephaestus** handles separately authorized platform or production work with actual tools and credentials. Current source is implementation evidence, not authority over accepted ADRs. If a real architecture/security conflict arises, identify the exact decision instead of guessing or silently bypassing it. Work on independent slices can run in isolated worktrees, even when an unrelated stabilization track is red.
+The **Dev Agent** implements and tests; **Chief** reviews the finished PR once and coordinates dependencies; **Hephaestus** handles separately authorized platform or production work with actual tools and credentials. Current source is implementation evidence, not authority over accepted ADRs. If a real architecture/security conflict arises, identify the exact decision instead of guessing or silently bypassing it. Work on independent slices can run in isolated worktrees, even when an unrelated stabilization track is red.
+
+The Dev Agent is a harness-independent role. Codex and other approved harnesses (such as Claude Code) may fulfil it only within their admitted identities, tools, permissions and execution environments; the role grants no new access or authority.
+
+Prefer plan + execution for routine authorized work; use plan-first where the existing approval boundaries require it. Reuse existing capabilities; pursue additional agentic infrastructure only for a demonstrated product need and with any applicable authorization.
 
 Within the approved outcome, favor the smallest secure maintainable implementation. Inspect the relevant source, tests and accepted ADRs; use standard engineering approaches and existing test fixtures. Diagnose and correct routine failures without asking for reauthorization on every iteration. Track unrelated discovered defects separately; never silently expand the product outcome.
 
@@ -140,7 +144,7 @@ Security is primarily enforced by **executed tests**, not serial human sign-offs
 
 ## Git and owner-decision boundary
 
-Codex may commit/push to its **non-protected task branch** and open/update a PR without another owner decision. Do not force-push, discard another agent's uncommitted work, rewrite shared history or bypass branch protection.
+The Dev Agent may commit/push to its **non-protected task branch** and open/update a PR without another owner decision. Do not force-push, discard another agent's uncommitted work, rewrite shared history or bypass branch protection.
 
 For M1, target `codex/m1-c1-integration` (C1) where appropriate. Chief may merge after a *single* completed-PR review when positive and security-negative acceptance, completeness, candidate-regression checks and applicable enforced GitHub requirements are satisfied. **Strict Restore alone is not proof of all slice requirements.** A merge into `develop` requires the owner's explicit approval and full MVP Validation.
 
