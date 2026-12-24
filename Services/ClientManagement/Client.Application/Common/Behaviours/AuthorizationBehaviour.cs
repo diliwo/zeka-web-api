@@ -4,6 +4,7 @@ using System.Diagnostics.Metrics;
 using MediatR;
 using ClientManagement.Application.Common.Authorization;
 using ClientManagement.Application.Clients.Queries.GetBeneficiaryIdentity;
+using ClientManagement.Application.Clients.Queries.LookupBeneficiaries;
 using ClientManagement.Application.Clients.Queries.MyClients;
 using ClientManagement.Application.ActionWrites;
 
@@ -14,7 +15,7 @@ public sealed class AuthorizationBehaviour<TRequest, TResponse>(TenantOperation 
     IActionWriteStore actionWrites, IActionAuthorityReads? authority = null,
     IActionWriteActivationGate? activation = null, ActionWriteAuthorityScope? actionScope = null,
     TimeProvider? clock = null, IMyClientsAssignmentReads? myClients = null,
-    IMyClientsReadSnapshot? myClientsSnapshot = null)
+    IMyClientsReadSnapshot? myClientsSnapshot = null, IUtcAssignmentPilotReadScope? utcPilot = null)
     : IPipelineBehavior<TRequest, TResponse> where TRequest : notnull
 {
     private static readonly Meter AuthorityMeter = new("ClientManagement.ActionAuthority.v1");
@@ -102,7 +103,16 @@ public sealed class AuthorizationBehaviour<TRequest, TResponse>(TenantOperation 
         var ordinaryMutation = ClientRequestActivityClassifier.Classify(typeof(TRequest))
             == ClientRequestActivity.OrdinaryOrganisationMutation;
         TResponse result;
-        if (request is GetMyClientsPageQuery or GetMyClientContactsQuery
+        if (request is LookupBeneficiariesQuery && utcPilot is not null)
+        {
+            result = await (myClientsSnapshot ?? throw new TenantAccessException(AccessFailure.Unavailable))
+                .ExecuteReadSnapshotAsync(async token =>
+                {
+                    await utcPilot.PrepareAsync(token);
+                    return await next();
+                }, cancellationToken);
+        }
+        else if (request is GetMyClientsPageQuery or GetMyClientContactsQuery
             || request is GetBeneficiaryIdentityQuery && myClients?.IsConfigured == true)
         {
             result = await (myClientsSnapshot ?? throw new TenantAccessException(AccessFailure.Unavailable))

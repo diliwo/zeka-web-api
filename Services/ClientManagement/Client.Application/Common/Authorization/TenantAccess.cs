@@ -62,8 +62,17 @@ public sealed class TenantOperation(ICurrentTenantAccess access, IOperationIdent
         AuthorizeCoreAsync("Clients.ViewAll", "Clients.ViewAssigned", "Clients.EditAll",
             "Clients.EditAssigned", cancellationToken);
 
-    private async Task AuthorizeCoreAsync(string allPermission, string? assignedPermission,
-        string? secondAllPermission, string? secondAssignedPermission, CancellationToken cancellationToken)
+    public Task<AuthorizedTenantMembership> AuthorizeAssignmentAsync(
+        Func<string, Guid, CancellationToken, Task<TenantAccessDecision>> resolveOnce,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(resolveOnce);
+        return AuthorizeCoreAsync("Clients.ManageAssignments", null, null, null, cancellationToken, resolveOnce);
+    }
+
+    private async Task<AuthorizedTenantMembership> AuthorizeCoreAsync(string allPermission, string? assignedPermission,
+        string? secondAllPermission, string? secondAssignedPermission, CancellationToken cancellationToken,
+        Func<string, Guid, CancellationToken, Task<TenantAccessDecision>>? resolveAssignmentOnce = null)
     {
         // A refused re-entry must not expose capabilities from an earlier decision.
         CanEditAll = false;
@@ -81,7 +90,9 @@ public sealed class TenantOperation(ICurrentTenantAccess access, IOperationIdent
             throw new TenantAccessException(AccessFailure.Denied, TenantAccessDiagnostics.PermissionCheckUnknown);
         }
 
-        var decision = await access.ResolveAsync(identity.SubjectId, identity.SelectedOrganisationId, cancellationToken);
+        var decision = resolveAssignmentOnce is null
+            ? await access.ResolveAsync(identity.SubjectId, identity.SelectedOrganisationId, cancellationToken)
+            : await resolveAssignmentOnce(identity.SubjectId, identity.SelectedOrganisationId, cancellationToken);
         if (decision.Outcome != TenantAccessOutcome.Authorized && decision.Membership is not null)
         {
             TenantAccessDiagnostics.Integrity("contradictory_response", logger);
@@ -111,6 +122,9 @@ public sealed class TenantOperation(ICurrentTenantAccess access, IOperationIdent
         if (!all && (assignedPermission is null || !permissions.Contains(assignedPermission))
             && (secondAssignedPermission is null || !permissions.Contains(secondAssignedPermission)))
             throw new TenantAccessException(AccessFailure.Denied);
+        if (resolveAssignmentOnce is not null && !permissions.Contains("Clients.ViewAll")
+            && !permissions.Contains("Clients.EditAll"))
+            throw new TenantAccessException(AccessFailure.Denied);
 
         if (established)
         {
@@ -134,6 +148,7 @@ public sealed class TenantOperation(ICurrentTenantAccess access, IOperationIdent
         }
         CanEditAll = permissions.Contains("Clients.EditAll");
         CanEditAssigned = permissions.Contains("Clients.EditAssigned");
+        return grant;
     }
 }
 

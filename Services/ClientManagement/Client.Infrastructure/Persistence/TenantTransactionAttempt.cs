@@ -147,12 +147,46 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
         return ExecuteOneAttemptAsync(work, organisation, ordinaryActivity: false, cancellationToken);
     }
     public Task<T> ExecuteOrdinaryOnceAsync<T>(Func<CancellationToken, Task<T>> work,
+        CancellationToken cancellationToken) => ExecuteOrdinaryOnceAsync(work, null, null, cancellationToken);
+
+    internal Task<T> ExecutePilotAssignmentOnceAsync<T>(Func<CancellationToken, Task<T>> work,
+        Action<DateTimeOffset> validateFinal, CancellationToken cancellationToken) =>
+        ExecuteOrdinaryOnceAsync(work, validateFinal,
+            database as UtcAssignmentPilotDbContext
+                ?? throw new InvalidOperationException("The assignment pilot requires its scoped database context."),
+            cancellationToken);
+
+    private Task<T> ExecuteOrdinaryOnceAsync<T>(Func<CancellationToken, Task<T>> work,
+        Action<DateTimeOffset>? validateFinal, UtcAssignmentPilotDbContext? assignmentPilot,
         CancellationToken cancellationToken)
     {
         var organisation = tenant.Current.OrganisationId.Value;
         if (organisation == Guid.Empty) throw new InvalidOperationException("Tenant context is not established.");
-        // Deliberately no EF execution strategy: a remote authority decision must never be replayed.
-        return ExecuteOneAttemptAsync(work, organisation, ordinaryActivity: true, cancellationToken);
+        // A remote authority decision must never be replayed.
+        return ExecuteOneAttemptAsync(work, organisation, ordinaryActivity: true, cancellationToken,
+            validateFinal: validateFinal, assignmentPilot: assignmentPilot);
+    }
+
+    internal async Task VerifyPilotDatabaseAsync(UtcAssignmentPilotScope scope, CancellationToken cancellationToken)
+    {
+        var organisation = tenant.Current.OrganisationId.Value;
+        scope.DemandCohort(organisation, scope.ClientId);
+        var connection = AssertNpgsql(database.Database.GetDbConnection());
+        var transaction = database.Database.CurrentTransaction?.GetDbTransaction();
+        if (!attempt.IsActive || attempt.OrganisationId != organisation || transaction is null
+            || !StringComparer.Ordinal.Equals(connection.Host, scope.Host) || connection.Port != scope.Port
+            || !StringComparer.Ordinal.Equals(connection.Database, scope.Database))
+            throw new TenantAccessException(AccessFailure.Unavailable);
+
+        await using var command = connection.CreateCommand();
+        command.Transaction = (NpgsqlTransaction)transaction;
+        if (!attempt.Allows(command)) throw new TenantAccessException(AccessFailure.Unavailable);
+        command.CommandText = "SELECT oid, current_user FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()";
+        await using var row = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await row.ReadAsync(cancellationToken) || row.GetFieldValue<uint>(0) != scope.DatabaseOid
+            || !StringComparer.Ordinal.Equals(row.GetString(1), "zeka_client_runtime")
+            || await row.ReadAsync(cancellationToken))
+            throw new TenantAccessException(AccessFailure.Unavailable);
     }
 
     public Task<T> ExecuteReadSnapshotAsync<T>(Func<CancellationToken, Task<T>> read, CancellationToken cancellationToken)
@@ -245,7 +279,8 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
 
     private async Task<T> ExecuteOneAttemptAsync<T>(Func<CancellationToken, Task<T>> work,
         Guid organisation, bool ordinaryActivity, CancellationToken cancellationToken,
-        IsolationLevel? isolationLevel = null)
+        IsolationLevel? isolationLevel = null, Action<DateTimeOffset>? validateFinal = null,
+        UtcAssignmentPilotDbContext? assignmentPilot = null)
     {
         try
         {
@@ -255,7 +290,8 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
             {
                 try
                 {
-                    return await ExecuteAttemptAsync(work, organisation, ordinaryActivity, cancellationToken, isolationLevel);
+                    return await ExecuteAttemptAsync(work, organisation, ordinaryActivity, cancellationToken,
+                        isolationLevel, validateFinal, assignmentPilot);
                 }
                 catch (Exception error) { throw new NonRetryableAttemptFailure(ExceptionDispatchInfo.Capture(error)); }
             });
@@ -267,7 +303,8 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
         }
     }
     private async Task<T> ExecuteAttemptAsync<T>(Func<CancellationToken, Task<T>> work, Guid organisation,
-        bool ordinaryActivity, CancellationToken cancellationToken, IsolationLevel? isolationLevel = null)
+        bool ordinaryActivity, CancellationToken cancellationToken, IsolationLevel? isolationLevel = null,
+        Action<DateTimeOffset>? validateFinal = null, UtcAssignmentPilotDbContext? assignmentPilot = null)
     {
         // Consumed for one mutation attempt only. Receipt-only ambiguous-commit reconciliation is a
         // separate read attempt in the same DI scope and must not recheck an aged authority decision.
@@ -275,6 +312,7 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
         cancellationToken.ThrowIfCancellationRequested();
         notifications.Clear();
         IDbContextTransaction? transaction = null;
+        var commitStarted = false;
         try
         {
             await database.Database.OpenConnectionAsync(cancellationToken);
@@ -290,7 +328,7 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
                 await DemandOrdinaryActivityAllowedAsync(
                     database.Database.GetDbConnection(), dbTransaction, organisation, cancellationToken);
             var result = await work(cancellationToken);
-            if (finalGuard)
+            if (finalGuard || validateFinal is not null)
             {
                 // This is deliberately the last SQL in the write transaction, after all handler DML.
                 // PostgreSQL time, not the application clock, decides freshness after any lock wait.
@@ -300,14 +338,22 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
                 var instant = await finalClock.ExecuteScalarAsync(cancellationToken);
                 if (instant is not DateTime postgresUtc)
                     throw new TenantAccessException(AccessFailure.Unavailable);
-                actionAuthority.ValidateFinal(new DateTimeOffset(DateTime.SpecifyKind(postgresUtc, DateTimeKind.Utc)));
+                var databaseNow = new DateTimeOffset(DateTime.SpecifyKind(postgresUtc, DateTimeKind.Utc));
+                if (finalGuard) actionAuthority.ValidateFinal(databaseNow);
+                validateFinal?.Invoke(databaseNow);
             }
-            try { await transaction.CommitAsync(cancellationToken); }
-            catch (Exception exception) { throw new TenantCommitIndeterminateException(exception); }
+            commitStarted = true;
+            if (assignmentPilot is not null)
+                await assignmentPilot.CommitAssignmentAsync(transaction, cancellationToken);
+            else
+            {
+                try { await transaction.CommitAsync(cancellationToken); }
+                catch (Exception exception) { throw new TenantCommitIndeterminateException(exception); }
+            }
             attempt.Record(TenantAttemptCommandCategory.Commit);
             return result;
         }
-        catch
+        catch (Exception error)
         {
             if (transaction is not null)
                 try
@@ -318,6 +364,9 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
                 catch { }
             database.ChangeTracker.Clear();
             notifications.Clear();
+            if (assignmentPilot is not null && !commitStarted
+                && UtcAssignmentPilotDbContext.IsTransientStatementFailure(error))
+                throw new TenantAccessException(AccessFailure.Unavailable);
             throw;
         }
         finally

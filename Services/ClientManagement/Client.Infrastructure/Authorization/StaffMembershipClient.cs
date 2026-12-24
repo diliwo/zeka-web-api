@@ -7,7 +7,16 @@ namespace ClientManagement.Infrastructure.Authorization;
 
 public sealed class StaffMembershipClient(HttpClient client, ITenantAccessCredential credential) : IStaffMembershipLink
 {
-    public async Task<bool> VerifyAsync(Guid organisationId, Guid membershipId, bool requireActive, CancellationToken cancellationToken)
+    public Task<bool> VerifyAsync(Guid organisationId, Guid membershipId, bool requireActive,
+        CancellationToken cancellationToken) =>
+        VerifyCoreAsync(organisationId, membershipId, requireActive, allowCredentialRetry: true, cancellationToken);
+
+    internal Task<bool> VerifyActiveOnceAsync(Guid organisationId, Guid membershipId,
+        CancellationToken cancellationToken) =>
+        VerifyCoreAsync(organisationId, membershipId, requireActive: true, allowCredentialRetry: false, cancellationToken);
+
+    private async Task<bool> VerifyCoreAsync(Guid organisationId, Guid membershipId, bool requireActive,
+        bool allowCredentialRetry, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(credential.BearerToken)) throw new TenantAccessException(AccessFailure.Unauthenticated);
@@ -16,7 +25,7 @@ public sealed class StaffMembershipClient(HttpClient client, ITenantAccessCreden
         deadline.CancelAfter(TimeSpan.FromSeconds(2));
         try
         {
-            for (var attempt = 1; attempt <= 2; attempt++)
+            for (int attempt = 1, maximumAttempts = allowCredentialRetry ? 2 : 1; attempt <= maximumAttempts; attempt++)
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get,
                     $"api/v1/tenant-access/{organisationId:D}/memberships/{membershipId:D}?includeInactive={!requireActive}");
@@ -25,7 +34,7 @@ public sealed class StaffMembershipClient(HttpClient client, ITenantAccessCreden
                 if (response.StatusCode == HttpStatusCode.NoContent) return true;
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
                 {
-                    if (attempt == 1 && credential is IWorkerCredential401Retry worker
+                    if (allowCredentialRetry && attempt == 1 && credential is IWorkerCredential401Retry worker
                         && await worker.ReloadAfterUnauthorizedAsync(deadline.Token))
                         continue;
                     throw new TenantAccessException(credential is IWorkerCredential401Retry

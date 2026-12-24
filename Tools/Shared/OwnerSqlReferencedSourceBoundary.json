@@ -2,7 +2,7 @@
   "schema": "zeka-owner-sql-referenced-source-boundary/v1",
   "reviewPolicy": "Every referenced compiled source/project file-set or byte change requires explicit source review and manifest acceptance; no automatic enrollment.",
   "baseRevision": "4806b71bfcfb168d53592692a935374981106af8",
-  "sourceGraphSha256": "2db9fdc4c4c9603e55fd3b7088d4af9207edd596ec5e414323302be1681d6d45",
+  "sourceGraphSha256": "7d9d1f06a734659b95085ca7294658d1eab473275b8679449fc93624279a5576",
   "runtimeOnlySources": {
     "Services/AdminAreaManagement/AdminAreaManagement.Infrastructure/Closures/AdminAreaClosureGate.cs": {
       "sha256": "31feff4756e455cd900c14201868fd55d18850849f71a9dc872a6039acc85c9d",
@@ -105,7 +105,7 @@
       "reason": "Existing Client runtime context, parent-lock, tenant-attempt or explicit lifecycle participant SQL outside the current owner tooling flow; migrator uses its separate deployment context."
     },
     "Services/ClientManagement/Client.Infrastructure/Persistence/TenantTransactionAttempt.cs": {
-      "sha256": "7b8935b3f8a89bf5a4a9d013f79c6320a758aabf2e14fb9eea3555529937342d",
+      "sha256": "d5eb78ac12c0c380dec8fc728d4582f8118906d819556cb3e1b4913a41469b6a",
       "classification": "service-runtime-only",
       "reason": "Existing Client runtime context, parent-lock, tenant-attempt or explicit lifecycle participant SQL outside the current owner tooling flow; migrator uses its separate deployment context."
     }

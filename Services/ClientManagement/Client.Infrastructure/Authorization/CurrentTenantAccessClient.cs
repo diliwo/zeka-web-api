@@ -26,8 +26,20 @@ public sealed class CurrentTenantAccessClient(HttpClient client, ITenantAccessCr
     private static readonly string[] RequiredProperties = ["ContractVersion", "SubjectId", "OrganisationId",
         "OrganisationMembershipId", "EffectivePermissionCodes", "DecisionVersion", "ObservedAtUtc"];
 
-    public async Task<TenantAccessDecision> ResolveAsync(string authenticatedSubjectId, Guid selectedOrganisationId,
-        CancellationToken cancellationToken)
+    public Task<TenantAccessDecision> ResolveAsync(string authenticatedSubjectId, Guid selectedOrganisationId,
+        CancellationToken cancellationToken) =>
+        ResolveCoreAsync(authenticatedSubjectId, selectedOrganisationId, allowRetries: true, cancellationToken);
+
+    internal Task<TenantAccessDecision> ResolveOnceAsync(string authenticatedSubjectId, Guid selectedOrganisationId,
+        CancellationToken cancellationToken) =>
+        ResolveCoreAsync(authenticatedSubjectId, selectedOrganisationId, allowRetries: false, cancellationToken);
+
+    internal Task<bool> VerifyActiveMembershipOnceAsync(Guid organisationId, Guid membershipId,
+        CancellationToken cancellationToken) =>
+        new StaffMembershipClient(client, credential).VerifyActiveOnceAsync(organisationId, membershipId, cancellationToken);
+
+    private async Task<TenantAccessDecision> ResolveCoreAsync(string authenticatedSubjectId, Guid selectedOrganisationId,
+        bool allowRetries, CancellationToken cancellationToken)
     {
         Activity? activity = null;
         TenantAccessDiagnostics.Observe(() =>
@@ -56,7 +68,7 @@ public sealed class CurrentTenantAccessClient(HttpClient client, ITenantAccessCr
             if (string.IsNullOrWhiteSpace(token)) return Finish(TenantAccessOutcome.Unauthenticated);
             // Two ordinary safe GETs, plus at most one worker-only 401 retry. All share this deadline.
             var retriedUnauthorized = false;
-            for (int attempt = 1, maximumAttempts = 2; attempt <= maximumAttempts; attempt++)
+            for (int attempt = 1, maximumAttempts = allowRetries ? 2 : 1; attempt <= maximumAttempts; attempt++)
             {
                 TenantAccessDiagnostics.Observe(() =>
                 {
@@ -70,7 +82,7 @@ public sealed class CurrentTenantAccessClient(HttpClient client, ITenantAccessCr
                     using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
                     if (response.StatusCode == HttpStatusCode.Unauthorized)
                     {
-                        if (!retriedUnauthorized && credential is IWorkerCredential401Retry worker
+                        if (allowRetries && !retriedUnauthorized && credential is IWorkerCredential401Retry worker
                             && await worker.ReloadAfterUnauthorizedAsync(deadline.Token))
                         {
                             token = credential.BearerToken;
@@ -84,7 +96,7 @@ public sealed class CurrentTenantAccessClient(HttpClient client, ITenantAccessCr
                             : Finish(TenantAccessOutcome.Unauthenticated);
                     }
                     if (response.StatusCode == HttpStatusCode.Forbidden) return Finish(TenantAccessOutcome.Denied);
-                    if (!response.IsSuccessStatusCode)
+                    if (!response.IsSuccessStatusCode || !allowRetries && response.StatusCode != HttpStatusCode.OK)
                     {
                         TenantAccessDiagnostics.Observe(() => Failures.Add(1,
                             new KeyValuePair<string, object?>("reason", TenantAccessDiagnostics.DependencyUnavailable)));
