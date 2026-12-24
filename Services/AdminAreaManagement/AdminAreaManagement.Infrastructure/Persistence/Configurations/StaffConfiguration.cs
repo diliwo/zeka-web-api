@@ -11,14 +11,14 @@ namespace AdminAreaManagement.Infrastructure.Persistence.Configurations
             builder.HasKey(r => new { r.Id });
             builder.Property(r => r.FirstName)
                 .IsRequired()
-                .HasMaxLength(20);
+                .HasMaxLength(100);
 
             builder.Property(r => r.LastName)
                 .IsRequired()
-                .HasMaxLength(20);
+                .HasMaxLength(100);
 
             builder.Property(r => r.UserName)
-                .HasMaxLength(60);
+                .HasMaxLength(256);
             builder.HasIndex(r => new { r.OrganisationId, r.UserName }).IsUnique();
             builder.HasIndex(r => new { r.OrganisationId, r.OrganisationMembershipId }).IsUnique();
             builder.Property(r => r.ProjectionVersion).IsConcurrencyToken();
@@ -27,7 +27,8 @@ namespace AdminAreaManagement.Infrastructure.Persistence.Configurations
             builder.HasOne(r => r.Team)
                 .WithMany(r => r.StaffMembers)
                 .HasForeignKey(r => new { r.TeamId, r.OrganisationId })
-                .HasPrincipalKey(r => new { r.Id, r.OrganisationId });
+                .HasPrincipalKey(r => new { r.Id, r.OrganisationId })
+                .OnDelete(DeleteBehavior.Cascade);
         }
     }
 }

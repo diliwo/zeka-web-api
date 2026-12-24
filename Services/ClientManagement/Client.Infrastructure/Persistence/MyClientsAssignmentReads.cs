@@ -9,9 +9,10 @@ namespace ClientManagement.Infrastructure.Persistence;
 
 internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext database,
     TenantTransactionExecutor transaction, TenantOperation operation, MyClientsSyntheticScope scope,
-    TimeProvider clock, ILogger<MyClientsAssignmentReads> logger) : IMyClientsAssignmentReads
+    TimeProvider clock, ILogger<MyClientsAssignmentReads> logger,
+    BeneficiaryCreationSyntheticScope creationScope, BeneficiaryCreationStore creation) : IMyClientsAssignmentReads
 {
-    public bool IsConfigured => scope.IsConfigured;
+    public bool IsConfigured => scope.IsConfigured || creationScope.IsConfigured;
 
     public async Task<MyClientsPageDto> PageAsync(int offset, CancellationToken cancellationToken)
     {
@@ -21,7 +22,7 @@ internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext data
             .Select(c => new { c.Id, c.FirstName, c.LastName, c.BirthDate }).ToListAsync(cancellationToken);
 
         return new MyClientsPageDto(rows.Take(MyClientsPagination.PageSize)
-            .Select(c => new MyClientListItemDto(c.Id, c.FirstName, c.LastName, DateOnly.FromDateTime(c.BirthDate)))
+            .Select(c => new MyClientListItemDto(c.Id, c.FirstName, c.LastName, c.BirthDate is { } dob ? DateOnly.FromDateTime(dob) : null))
             .ToArray(), rows.Count > MyClientsPagination.PageSize);
     }
 
@@ -37,16 +38,25 @@ internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext data
             Country = EF.Property<string?>(c, "AddressCountry"),
             c.Phone,
             c.MobilePhone,
-            c.Email
+            c.Email,
+            c.AddressBox,
+            c.EmailAddresses,
+            c.PhoneNumbers,
+            c.GenderIdentity,
+            c.Pronouns
         }).SingleOrDefaultAsync(cancellationToken);
 
         if (row is null) return null;
         var address = row.Street is null && row.Number is null && row.Postcode is null
-            && row.City is null && row.Country is null
+            && row.City is null && row.Country is null && row.AddressBox is null
             ? null
-            : new MyClientAddressDto(row.Street, row.Number, row.Postcode, row.City, row.Country);
+            : new MyClientAddressDto(row.Street, row.Number, row.Postcode, row.City, row.Country) { Box = row.AddressBox };
         return new MyClientContactsDto(address, row.Phone?.PhoneNumber, row.MobilePhone?.PhoneNumber,
-            row.Email?.EmailAddress);
+            row.Email?.EmailAddress)
+        {
+            Emails = row.EmailAddresses, PhoneNumbers = row.PhoneNumbers,
+            Gender = row.GenderIdentity, Pronouns = row.Pronouns
+        };
     }
 
     public async Task<BeneficiaryIdentityDto?> IdentityAsync(int beneficiaryId, CancellationToken cancellationToken)
@@ -56,19 +66,47 @@ internal sealed partial class MyClientsAssignmentReads(ApplicationDbContext data
             .SingleOrDefaultAsync(cancellationToken);
     }
 
+    public async Task<MyClientCaseHistoryDto?> CaseHistoryAsync(int beneficiaryId, CancellationToken cancellationToken)
+    {
+        var visible = await VisibleAsync(beneficiaryId, cancellationToken);
+        if (!await visible.AnyAsync(cancellationToken)) return null;
+
+        var cases = await database.SocialCases.AsNoTracking().Where(s => s.ClientId == beneficiaryId
+            && s.OrganisationId == operation.OrganisationId && !s.Softdelete)
+            .OrderByDescending(s => s.StartDate).ThenByDescending(s => s.Id)
+            .Select(s => new
+            {
+                s.StartedAtUtc, s.StartDate, s.EndDate,
+                Worker = s.SocialWorker.FirstName + " " + s.SocialWorker.LastName
+            }).ToArrayAsync(cancellationToken);
+        return new MyClientCaseHistoryDto(cases.Select(s => new MyClientCaseDto(s.StartedAtUtc,
+            DateOnly.FromDateTime(s.StartDate), s.EndDate is { } end ? DateOnly.FromDateTime(end) : null,
+            s.Worker)).ToArray());
+    }
+
     private async Task<IQueryable<Client>> VisibleAsync(int? beneficiaryId, CancellationToken cancellationToken)
     {
         // Only explicitly sealed fixture intervals have UTC wall-value provenance.
-        var instant = DateTime.SpecifyKind(clock.GetUtcNow().UtcDateTime, DateTimeKind.Unspecified);
-        var worker = await RequireFixtureAsync(cancellationToken);
+        var instant = clock.GetUtcNow().UtcDateTime;
+        var legacyBoundary = DateTime.SpecifyKind(instant, DateTimeKind.Unspecified);
         var organisation = operation.OrganisationId;
+        int? worker;
+        if (creationScope.IsConfigured)
+        {
+            await creation.VerifyCohortAsync(organisation, cancellationToken);
+            worker = (await creation.WorkerAsync(organisation, operation.MembershipId, cancellationToken))?.Id;
+        }
+        else
+        {
+            worker = await RequireFixtureAsync(cancellationToken);
+        }
         var clients = database.Clients.AsNoTracking()
             .Where(c => c.OrganisationId == organisation && !c.Softdelete && c.Id > 0);
         if (worker is not { } workerId)
             return clients.Where(_ => false);
 
-        var active = database.SocialCases.AsNoTracking().Where(s => s.OrganisationId == organisation
-            && !s.Softdelete && s.StartDate <= instant && (s.EndDate == null || instant < s.EndDate));
+        var active = database.SocialCases.AsNoTracking().Where(s => s.OrganisationId == organisation)
+            .Where(CurrentAssignment.ActiveAt(instant, legacyBoundary));
         var mine = active.Where(s => s.SocialWorkerId == workerId);
         if (beneficiaryId is { } id)
             clients = clients.Where(c => c.Id == id);

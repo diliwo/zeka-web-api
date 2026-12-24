@@ -57,6 +57,7 @@ public static class DependencyInjection
         {
             options.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo { Title = "Client.API", Version = "v1" });
             options.OperationFilter<Controllers.SupportNoteOperationFilter>();
+            options.OperationFilter<Controllers.BeneficiaryCreationOperationFilter>();
         });
     }
 

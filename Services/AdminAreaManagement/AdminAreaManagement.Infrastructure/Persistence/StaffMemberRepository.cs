@@ -1,4 +1,4 @@
-﻿using System.Linq.Dynamic.Core;
+using System.Linq.Dynamic.Core;
 using AdminAreaManagement.Core.Entities;
 using AdminAreaManagement.Core.Interfaces;
 using LinqKit;
@@ -33,6 +33,11 @@ namespace AdminAreaManagement.Infrastructure.Persistence
         {
             return _context.StaffMembers.FirstOrDefault(s => s.Id == id);
         }
+
+        public Task<StaffMember?> FindByMembershipAsync(Guid organisationId, Guid membershipId,
+            CancellationToken cancellationToken) =>
+            _context.StaffMembers.SingleOrDefaultAsync(staff => staff.OrganisationId == organisationId
+                && staff.OrganisationMembershipId == membershipId, cancellationToken);
 
         public bool StaffMemberBelongsToTeam(string username, int idService)
         {

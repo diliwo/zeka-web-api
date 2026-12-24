@@ -2,7 +2,7 @@
   "schemaVersion": 12,
   "service": "ClientManagement",
   "modelContext": "ClientManagement.Infrastructure.Persistence.DeploymentDbContext",
-  "migrationId": "20261013163209_ClientActionWritePrerequisite",
+  "migrationId": "20261202185045_BeneficiaryCreation",
   "ownerRole": "zeka_client_owner",
   "migratorRole": "zeka_client_migrator",
   "runtimeRole": "zeka_client_runtime",

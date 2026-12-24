@@ -1,5 +1,6 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using Microsoft.EntityFrameworkCore.Metadata;
 
 namespace ClientManagement.Infrastructure.Persistence.Configurations
 {
@@ -17,12 +18,20 @@ namespace ClientManagement.Infrastructure.Persistence.Configurations
                 .IsRequired();
             builder
                 .Ignore(b => b.FullName);
-            builder.Property(b => b.ReferenceNumber)
-                .IsRequired();
+            builder.Property(b => b.ReferenceNumber).IsRequired(false);
             builder.HasIndex(b => new { b.OrganisationId, b.ReferenceNumber }).IsUnique();
             builder.Property(b => b.Ssn)
-                .IsRequired()
+                .IsRequired(false)
                 .UsePropertyAccessMode(PropertyAccessMode.Property);
+            builder.Property(b => b.GenderIdentity).HasMaxLength(100);
+            builder.Property(b => b.Pronouns).HasMaxLength(100);
+            builder.Property(b => b.AddressBox).HasColumnName("Address_Box").HasMaxLength(30);
+            builder.Property(b => b.EmailAddresses).HasColumnType("text[]");
+            builder.Property(b => b.PhoneNumbers).HasColumnType("text[]");
+            builder.Property(b => b.CreatorMembershipId).Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
+            builder.Property(b => b.CreatorSubjectId).Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
+            builder.Property(b => b.CreatedAtUtc).HasColumnType("timestamp with time zone")
+                .Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
             builder.Ignore(b => b.Address);
             foreach (var part in new[] { "Number", "Street", "PostalCode", "City", "Country" })
                 builder.Property<string>("Address" + part).HasColumnName("Address_" + part).IsRequired(false);

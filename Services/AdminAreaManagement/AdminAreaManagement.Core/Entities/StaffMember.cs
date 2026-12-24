@@ -1,4 +1,4 @@
-﻿using AdminAreaManagement.Core.Common;
+using AdminAreaManagement.Core.Common;
 
 namespace AdminAreaManagement.Core.Entities
 {
@@ -14,12 +14,22 @@ namespace AdminAreaManagement.Core.Entities
             OrganisationMembershipId = membershipId;
         }
 
+        public static StaffMember EnableCaseWorker(Guid membershipId, string firstName, string lastName, string userName)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(firstName);
+            ArgumentException.ThrowIfNullOrWhiteSpace(lastName);
+            ArgumentException.ThrowIfNullOrWhiteSpace(userName);
+            var staff = new StaffMember { FirstName = firstName, LastName = lastName, UserName = userName };
+            staff.LinkMembership(membershipId);
+            return staff;
+        }
+
         public void AdvanceProjectionVersion() => ProjectionVersion = checked(ProjectionVersion + 1);
         public string FirstName { get; set; }
         public string LastName { get; set; }
         public string FullName => $"{LastName} {FirstName}";
         public string UserName { get; set; }
-        public int TeamId { get; set; }
+        public int? TeamId { get; set; }
         public Team? Team { get; set; }
 
         // Just for hydratation

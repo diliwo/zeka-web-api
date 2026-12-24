@@ -54,7 +54,7 @@ namespace AdminAreaManagement.Application.Staffs.Commands.CreateStaffmember
                 _repository.Save();
 
                 //get team
-                var team = _repository.Team.Get(entity.TeamId);
+                var team = _repository.Team.Get(request.TeamId);
                 if (team == null)
                 {
                     throw new NotFoundException(nameof(team), request.TeamId);

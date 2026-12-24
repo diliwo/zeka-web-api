@@ -1,4 +1,4 @@
-﻿using AdminAreaManagement.Core.Entities;
+using AdminAreaManagement.Core.Entities;
 
 namespace AdminAreaManagement.Core.Interfaces
 {
@@ -6,6 +6,7 @@ namespace AdminAreaManagement.Core.Interfaces
     {
         void Persist(StaffMember StaffMember);
         StaffMember Get(int id);
+        Task<StaffMember?> FindByMembershipAsync(Guid organisationId, Guid membershipId, CancellationToken cancellationToken);
         IQueryable<StaffMember> GetStaffMembers(string filter = null, string orderBy = "");
         void SoftDelete(StaffMember StaffMember);
         bool StaffMemberBelongsToTeam(string username, int idService);

@@ -2,7 +2,7 @@
   "schemaVersion": 10,
   "service": "AdminAreaManagement",
   "modelContext": "AdminAreaManagement.Infrastructure.Persistence.DeploymentDbContext",
-  "migrationId": "20260928150135_Life02AdminAreaClosureParticipant",
+  "migrationId": "20261202190000_CaseWorkerStaffWithoutTeam",
   "ownerRole": "zeka_adminarea_owner",
   "migratorRole": "zeka_adminarea_migrator",
   "runtimeRole": "zeka_adminarea_runtime",

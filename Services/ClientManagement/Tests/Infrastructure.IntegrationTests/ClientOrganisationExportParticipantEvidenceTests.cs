@@ -1,6 +1,7 @@
 using System.Text;
 using ClientManagement.Application.Common.Authorization;
 using ClientManagement.Application.Lifecycle;
+using ClientManagement.Core.Entities;
 using ClientManagement.Infrastructure.Persistence;
 using ClientManagement.Infrastructure.Persistence.Lifecycle;
 using Microsoft.EntityFrameworkCore;
@@ -107,8 +108,13 @@ public sealed class ClientOrganisationExportParticipantEvidenceTests(PostgreSqlC
         var file = Assert.Single(Directory.GetFiles(artifacts.Root, "beneficiaries.csv.*.artifact", SearchOption.AllDirectories));
         var content = await File.ReadAllBytesAsync(file);
         Assert.Equal(beneficiary.ContentSha256, ClientExportCanonical.Sha256(content));
-        Assert.Contains("synthetic-reference", Encoding.UTF8.GetString(content), StringComparison.Ordinal);
-        Assert.DoesNotContain(otherOrganisation.ToString("D"), Encoding.UTF8.GetString(content), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("client-export-csv-v2", beneficiary.SchemaVersion);
+        Assert.Equal("client-export-csv-v1", assessments.SchemaVersion);
+        var beneficiaryContent = Encoding.UTF8.GetString(content);
+        Assert.StartsWith("id,first_name,last_name,birth_date,nationality,", beneficiaryContent);
+        Assert.DoesNotContain("reference_number", beneficiaryContent, StringComparison.Ordinal);
+        Assert.DoesNotContain("synthetic-reference", beneficiaryContent, StringComparison.Ordinal);
+        Assert.DoesNotContain(otherOrganisation.ToString("D"), beneficiaryContent, StringComparison.OrdinalIgnoreCase);
 
         var assessmentFile = Assert.Single(Directory.GetFiles(
             artifacts.Root, "structured-assessments.csv.*.artifact", SearchOption.AllDirectories));
@@ -144,6 +150,75 @@ public sealed class ClientOrganisationExportParticipantEvidenceTests(PostgreSqlC
         await Invoke(provider, organisation, participant => participant.ReleaseFenceAsync(
             new ReleaseOrganisationExportFenceV1(Header(operation, organisation, Guid.NewGuid(), correlation), entered.FenceToken)));
         await SeedSyntheticClient(provider, organisation, 24, softDeleted: false);
+    }
+
+    [Fact]
+    public async Task Client_export_preserves_repeated_contacts_and_exact_utc_assignment_boundary()
+    {
+        var organisation = Guid.NewGuid();
+        var membership = Guid.NewGuid();
+        var subject = Guid.NewGuid();
+        var snapshotAt = new DateTimeOffset(2026, 3, 29, 10, 11, 12, TimeSpan.Zero).AddTicks(1234560);
+        using var artifacts = new TemporaryArtifacts();
+        await using var provider = Provider(organisation, artifacts.Root, new FixedClock(snapshotAt.AddTicks(-10)));
+        await InTenant(provider, organisation, services =>
+            services.GetRequiredService<ITenantTransactionExecutor>().ExecuteAsync(async token =>
+            {
+                var db = services.GetRequiredService<ApplicationDbContext>();
+                var worker = new SocialWorker();
+                worker.ApplyProjection(membership, 1, Guid.NewGuid(), true,
+                    "Synthetic", "Worker", "export-test-worker", string.Empty, string.Empty);
+                db.SocialWorkers.Add(worker);
+                await db.SaveChangesAsync(token);
+
+                var current = Client.CreateSelfAssigned("Synthetic", "Export", new DateOnly(2002, 1, 2),
+                    "nonbinary", "they/them", "A-12",
+                    ["primary@example.test", "alternate@example.test"], ["+32000000001", "+32000000002"],
+                    membership, subject, snapshotAt.UtcDateTime);
+                var future = Client.CreateSelfAssigned("Synthetic", "Future", null, null, null, null,
+                    [], [], membership, subject, snapshotAt.UtcDateTime.AddTicks(10));
+                db.AddRange(SocialCase.StartSelfAssignment(current, worker.Id, current.CreatedAtUtc!.Value),
+                    SocialCase.StartSelfAssignment(future, worker.Id, future.CreatedAtUtc!.Value));
+                var legacy = ClientManagement.Tests.Common.SyntheticClient.Create(
+                    ClientManagement.Tests.Common.SyntheticClient.Niss(83));
+                db.Add(new SocialCase(legacy, new DateTime(2026, 3, 28), worker));
+                await db.SaveChangesAsync(token);
+            }, default));
+
+        var operation = Guid.NewGuid();
+        var correlation = Guid.NewGuid();
+        var entered = await Invoke(provider, organisation, participant => participant.EnterFenceAsync(
+            new(Header(operation, organisation, Guid.NewGuid(), correlation))));
+        var ready = await Invoke(provider, organisation, participant => participant.StageAsync(
+            Stage(operation, organisation, correlation, entered, snapshotAt)));
+
+        var beneficiaries = await ReadCategory("beneficiaries");
+        Assert.StartsWith(
+            "id,first_name,last_name,birth_date,nationality,address_box,gender_identity,pronouns,email_addresses_json,phone_numbers_json,soft_deleted\n",
+            beneficiaries);
+        Assert.Contains(
+            """,Synthetic,Export,2002-01-02,,A-12,nonbinary,they/them,"[""primary@example.test"",""alternate@example.test""]","[""+32000000001"",""+32000000002""]",false""",
+            beneficiaries, StringComparison.Ordinal);
+
+        var cases = await ReadCategory("case-histories");
+        Assert.Contains(",2026-03-29,,,2026-03-29T10:11:12.123456Z,false\n", cases, StringComparison.Ordinal);
+        Assert.Contains(",2026-03-29,,,2026-03-29T10:11:12.123457Z,false\n", cases, StringComparison.Ordinal);
+        var assignments = await ReadCategory("beneficiary-assignments");
+        Assert.Contains(",2026-03-29,,2026-03-29T10:11:12.123456Z,true,false\n", assignments, StringComparison.Ordinal);
+        Assert.Contains(",2026-03-29,,2026-03-29T10:11:12.123457Z,false,false\n", assignments, StringComparison.Ordinal);
+        Assert.Contains(",2026-03-28,,,true,false\n", assignments, StringComparison.Ordinal);
+
+        async Task<string> ReadCategory(string category)
+        {
+            var fragment = Assert.Single(ready.Categories, item => item.Category == category);
+            Assert.Equal(3, fragment.RecordCount);
+            Assert.Equal("client-export-csv-v2", fragment.SchemaVersion);
+            var file = Assert.Single(Directory.GetFiles(
+                artifacts.Root, $"{category}.csv.*.artifact", SearchOption.AllDirectories));
+            var content = await File.ReadAllBytesAsync(file);
+            Assert.Equal(fragment.ContentSha256, ClientExportCanonical.Sha256(content));
+            return Encoding.UTF8.GetString(content);
+        }
     }
 
     [Fact]
@@ -276,9 +351,10 @@ public sealed class ClientOrganisationExportParticipantEvidenceTests(PostgreSqlC
         Assert.Equal("organisation_export_fence_evidence_stale", exception.Message);
     }
 
-    private ServiceProvider Provider(Guid fixtureOrganisation, string artifactRoot)
+    private ServiceProvider Provider(Guid fixtureOrganisation, string artifactRoot, TimeProvider? clock = null)
     {
         var services = ProductionServices();
+        if (clock is not null) services.AddSingleton(clock);
         services.AddClientExportFixtureParticipant(fixtureOrganisation, artifactRoot);
         return services.BuildServiceProvider();
     }
@@ -399,18 +475,23 @@ public sealed class ClientOrganisationExportParticipantEvidenceTests(PostgreSqlC
     }
 
     private static StageOrganisationExportV1 Stage(Guid operation, Guid organisation, Guid correlation,
-        OrganisationExportFenceEnteredV1 entered)
+        OrganisationExportFenceEnteredV1 entered, DateTimeOffset? snapshotAt = null)
     {
         var evidence = new CompleteExportFenceEvidenceV1(Guid.NewGuid(), new string('a', 64),
             [new ExportFenceParticipantRequirementV1(ClientExportContract.ParticipantId, LifecycleContractV1.Version)],
             [new ExportFenceReceiptV1(entered)]);
         return new StageOrganisationExportV1(Header(operation, organisation, Guid.NewGuid(), correlation),
-            entered.EnteredAt.AddTicks(1), evidence);
+            snapshotAt ?? entered.EnteredAt.AddTicks(1), evidence);
     }
 
     private static LifecycleMessageHeaderV1 Header(Guid operation, Guid organisation, Guid message, Guid correlation) =>
         new(operation, organisation, 1, ClientExportContract.ParticipantId, LifecycleContractV1.Version,
             message, Guid.NewGuid(), correlation);
+
+    private sealed class FixedClock(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+    }
 
     private sealed class TemporaryArtifacts : IDisposable
     {

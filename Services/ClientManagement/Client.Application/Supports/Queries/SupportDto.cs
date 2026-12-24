@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using ClientManagement.Application.Clients.Queries.GetClients;
 
 namespace ClientManagement.Application.Supports.Queries
@@ -6,6 +7,8 @@ namespace ClientManagement.Application.Supports.Queries
     {
         public int SupportId { get; set; }
         public DateTime StartDate { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public DateTime? StartedAtUtc { get; set; }
         public DateTime? EndDate { get; set; } = DateTime.Now;
         public int StaffMemberId { get; set; }
         public int ClientId { get; set; }

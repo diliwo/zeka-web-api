@@ -57,13 +57,26 @@ namespace Zeka.Gateway
         private const string MyClientsPath = BeneficiariesPath + "my-clients/";
         private const string MyClientsPagesPath = MyClientsPath + "pages/";
         private const string ContactsSuffix = "/contacts";
+        private const string CaseHistorySuffix = "/case-history";
+        private const string CreatePath = BeneficiariesPath + "create";
+        private const string EligibilityPath = BeneficiariesPath + "creation-eligibility";
+        private const string ReceiptPath = BeneficiariesPath + "creation-receipt";
+        private const string CaseWorkersPath = "/api/v1/case-workers/";
+        private const string ActivationSuffix = "/activation";
+        private const string ActivationPath = CaseWorkersPath + "{membershipId}" + ActivationSuffix;
+        private const string ActivationStatusPath = ActivationPath + "/{projectionVersion}";
+        private const string ActivationCandidatesPath = CaseWorkersPath + "activation-candidates";
         private const string OrganisationHeader = "X-Organisation-Id";
         private static readonly (string Key, string Method, string Path)[] ClientRoutes =
         [
             ("POST", "POST", BeneficiariesPath + "lookup"),
             ("GET", "GET", BeneficiariesPath + "{beneficiaryId}" + IdentitySuffix),
             ("MyClientsPage", "GET", MyClientsPagesPath + "{page}"),
-            ("MyClientContacts", "GET", MyClientsPath + "{beneficiaryId}" + ContactsSuffix)
+            ("MyClientContacts", "GET", MyClientsPath + "{beneficiaryId}" + ContactsSuffix),
+            ("BeneficiaryCaseHistory", "GET", BeneficiariesPath + "{beneficiaryId}" + CaseHistorySuffix),
+            ("CreateBeneficiary", "POST", CreatePath),
+            ("CreateBeneficiaryEligibility", "GET", EligibilityPath),
+            ("CreateBeneficiaryReceipt", "GET", ReceiptPath)
         ];
         private static readonly (string Method, string Path)[] Routes =
         [
@@ -120,6 +133,7 @@ namespace Zeka.Gateway
                     route.DownstreamHostAndPorts = [new() { Host = policy.Target.Host, Port = policy.Target.Port }];
                 }
                 ConfigureClientRoutes(file, policy);
+                ConfigureCaseWorkerRoutes(file, policy);
             });
         }
 
@@ -134,29 +148,53 @@ namespace Zeka.Gateway
             // Only these explicit Client routes can use this authority. JSON routes cannot retarget them.
             foreach (var route in ClientRoutes)
             {
-                file.Routes.Add(new FileRoute
+                var downstream = route.Path switch
                 {
-                    Key = "GatewayClientTransport:" + route.Key,
-                    UpstreamPathTemplate = route.Path,
-                    DownstreamPathTemplate = route.Path,
-                    UpstreamHttpMethod = [route.Method],
-                    RouteIsCaseSensitive = true,
-                    Priority = int.MaxValue,
-                    DownstreamScheme = target.Scheme,
-                    DownstreamHostAndPorts = [new() { Host = target.Host, Port = target.Port }],
-                    DangerousAcceptAnyServerCertificateValidator = false,
-                    FileCacheOptions = new() { TtlSeconds = 0 },
-                    HttpHandlerOptions = new()
-                    {
-                        AllowAutoRedirect = false,
-                        UseCookieContainer = false,
-                        UseTracing = false,
-                        UseProxy = false
-                    }
-                });
+                    CreatePath => "/api/clients",
+                    EligibilityPath => "/api/clients/creation-eligibility",
+                    ReceiptPath => "/api/clients/creation-receipt",
+                    _ => route.Path
+                };
+                AddTenantRoute(file, "GatewayClientTransport:" + route.Key, route.Method, route.Path, downstream, target);
             }
             policy.ClientValid = true;
         }
+
+        private static void ConfigureCaseWorkerRoutes(FileConfiguration file, Policy policy)
+        {
+            policy.CaseWorkerValid = false;
+            if (!policy.ClientValid || policy.AdminAreaTarget is not { } target
+                || file.Routes.Any(route => route.UpstreamPathTemplate?.StartsWith(
+                    CaseWorkersPath, StringComparison.OrdinalIgnoreCase) == true))
+                return;
+
+            AddTenantRoute(file, "GatewayCaseWorkerTransport:Activate", "POST", ActivationPath, ActivationPath, target);
+            AddTenantRoute(file, "GatewayCaseWorkerTransport:Status", "GET", ActivationStatusPath, ActivationStatusPath, policy.ClientTarget!);
+            AddTenantRoute(file, "GatewayCaseWorkerTransport:Candidates", "GET", ActivationCandidatesPath, ActivationCandidatesPath, policy.Target!);
+            policy.CaseWorkerValid = true;
+        }
+
+        private static void AddTenantRoute(FileConfiguration file, string key, string method, string path,
+            string downstream, Uri target) => file.Routes.Add(new FileRoute
+        {
+            Key = key,
+            UpstreamPathTemplate = path,
+            DownstreamPathTemplate = downstream,
+            UpstreamHttpMethod = [method],
+            RouteIsCaseSensitive = true,
+            Priority = int.MaxValue,
+            DownstreamScheme = target.Scheme,
+            DownstreamHostAndPorts = [new() { Host = target.Host, Port = target.Port }],
+            DangerousAcceptAnyServerCertificateValidator = false,
+            FileCacheOptions = new() { TtlSeconds = 0 },
+            HttpHandlerOptions = new()
+            {
+                AllowAutoRedirect = false,
+                UseCookieContainer = false,
+                UseTracing = false,
+                UseProxy = false
+            }
+        });
 
         public static void UseLocalStackHealthChecks(this WebApplication app)
         {
@@ -177,7 +215,8 @@ namespace Zeka.Gateway
         private sealed class LocalStackReadiness(Policy policy) : IHealthCheck
         {
             public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context,
-                CancellationToken cancellationToken = default) => Task.FromResult(policy.Valid && (!policy.ClientConfigured || policy.ClientValid)
+                CancellationToken cancellationToken = default) => Task.FromResult(policy.Valid
+                    && (!policy.ClientConfigured || policy.ClientValid) && (!policy.AdminAreaConfigured || policy.CaseWorkerValid)
                     ? HealthCheckResult.Healthy()
                     : HealthCheckResult.Unhealthy("Gateway transport unavailable."));
         }
@@ -196,7 +235,12 @@ namespace Zeka.Gateway
                     ? http.Request.Method : "other";
                 var correlation = Guid.NewGuid().ToString("N"); // Never trust a caller's correlation value.
                 var failed = false;
-                try { await next(http); }
+                try
+                {
+                    if (method == "POST" && path == "/clients")
+                    { http.Response.StatusCode = 404; return; }
+                    await next(http);
+                }
                 catch { failed = true; throw; }
                 finally
                 {
@@ -220,12 +264,14 @@ namespace Zeka.Gateway
                         var path = http.Request.Path.Value!;
                         var clientRoute = policy.ClientConfigured && ClientRoutes.Any(route =>
                             route.Method == http.Request.Method && MatchesRoute(route.Path, path));
+                        var workerRoute = policy.AdminAreaConfigured && MatchesCaseWorkerRoute(http.Request.Method, path);
                         var browserRoute = Routes.Any(route => route.Method == http.Request.Method &&
                             MatchesRoute(route.Path, path));
-                        if (!(browserRoute || clientRoute)
+                        if (!(browserRoute || clientRoute || workerRoute)
                             || http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestFeature>()?.RawTarget?.Contains('%') == true)
                         { http.Response.StatusCode = 404; return; }
-                        if (!(clientRoute ? policy.ClientValid : policy.Valid) || !http.Request.IsHttps
+                        var routeAvailable = workerRoute ? policy.CaseWorkerValid : clientRoute ? policy.ClientValid : policy.Valid;
+                        if (!routeAvailable || !http.Request.IsHttps
                             || http.Request.Scheme + "://" + http.Request.Host != policy.Origin)
                         { http.Response.StatusCode = 503; return; }
                         var forwarding = http.Request.Headers.Keys.Where(name => name.Equals("Forwarded", StringComparison.OrdinalIgnoreCase)
@@ -236,13 +282,17 @@ namespace Zeka.Gateway
                         if (forwarding.Length != 0 || peer is null || !policy.Peers.Contains(peer))
                         { http.Response.StatusCode = 503; return; }
                         if (http.Request.QueryString.HasValue) { http.Response.StatusCode = 400; return; }
-                        if (http.Request.Headers.Origin.Count > 0 && (http.Request.Headers.Origin.Count != 1
-                            || http.Request.Headers.Origin[0] != policy.Origin))
+                        var requireOrigin = http.Request.Method == "POST" && (workerRoute || path == CreatePath);
+                        if ((requireOrigin || http.Request.Headers.Origin.Count > 0)
+                            && (http.Request.Headers.Origin.Count != 1 || http.Request.Headers.Origin[0] != policy.Origin))
                         { http.Response.StatusCode = 403; return; }
-                        if (clientRoute)
+                        if (clientRoute || workerRoute)
                         {
                             if (ClientHeaderFailure(http.Request) is { } status)
                             { http.Response.StatusCode = status; return; }
+                            if ((path == CreatePath || path == ReceiptPath) && !HasIdempotencyKey(http.Request))
+                            { http.Response.StatusCode = 400; return; }
+                            // The resource routes use explicit bearer authority without ambient browser cookies.
                             http.Request.Headers.Remove("Cookie");
                         }
                         else
@@ -255,6 +305,25 @@ namespace Zeka.Gateway
                     });
                     branch.UseCors(Prefix);
                 });
+        }
+
+        private static bool HasIdempotencyKey(HttpRequest request)
+        {
+            var key = request.Headers["Idempotency-Key"];
+            return key.Count == 1 && Guid.TryParseExact(key[0], "D", out var value) && value != Guid.Empty
+                && key[0] == value.ToString("D");
+        }
+
+        private static bool MatchesCaseWorkerRoute(string method, string path) =>
+            method == "POST" && GuidSegment(path, CaseWorkersPath, ActivationSuffix)
+            || method == "GET" && (path == ActivationCandidatesPath || MatchesActivationStatus(path));
+
+        private static bool MatchesActivationStatus(string path)
+        {
+            var slash = path.LastIndexOf('/');
+            return slash >= 0 && GuidSegment(path[..slash], CaseWorkersPath, ActivationSuffix)
+                && long.TryParse(path.AsSpan(slash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var version)
+                && version > 0 && path.AsSpan(slash + 1).SequenceEqual(version.ToString(CultureInfo.InvariantCulture));
         }
 
         private static int? ClientHeaderFailure(HttpRequest request)
@@ -275,6 +344,7 @@ namespace Zeka.Gateway
             "/api/v1/tenant-access/{organisationId}" => GuidSegment(path, "/api/v1/tenant-access/", ""),
             "/api/v1/browser-organisations/{organisationId}/access" => GuidSegment(path, "/api/v1/browser-organisations/", "/access"),
             BeneficiariesPath + "{beneficiaryId}" + IdentitySuffix => PositiveIntegerSegment(path, BeneficiariesPath, IdentitySuffix),
+            BeneficiariesPath + "{beneficiaryId}" + CaseHistorySuffix => PositiveIntegerSegment(path, BeneficiariesPath, CaseHistorySuffix),
             MyClientsPagesPath + "{page}" => PositiveIntegerSegment(path, MyClientsPagesPath, ""),
             MyClientsPath + "{beneficiaryId}" + ContactsSuffix => PositiveIntegerSegment(path, MyClientsPath, ContactsSuffix),
             _ => template == path
@@ -305,6 +375,9 @@ namespace Zeka.Gateway
             internal bool ClientConfigured { get; }
             internal bool ClientValid { get; set; }
             internal Uri? ClientTarget { get; }
+            internal bool AdminAreaConfigured { get; }
+            internal bool CaseWorkerValid { get; set; }
+            internal Uri? AdminAreaTarget { get; }
             internal string? Origin { get; }
             internal Uri? Target { get; }
             internal HashSet<string> Peers { get; } = new(StringComparer.Ordinal);
@@ -313,6 +386,8 @@ namespace Zeka.Gateway
                 Origin = configuration[Prefix + ":Origin"];
                 var clientOrigin = configuration[Prefix + ":ClientDownstreamOrigin"];
                 ClientConfigured = clientOrigin is not null;
+                var adminAreaOrigin = configuration[Prefix + ":AdminAreaDownstreamOrigin"];
+                AdminAreaConfigured = adminAreaOrigin is not null;
                 if (!Uri.TryCreate(Origin, UriKind.Absolute, out var origin) || origin.Scheme != "https"
                     || Origin != origin.GetLeftPart(UriPartial.Authority) || origin.UserInfo.Length != 0
                     || !Uri.TryCreate(configuration[Prefix + ":DownstreamOrigin"], UriKind.Absolute, out var target)
@@ -323,6 +398,10 @@ namespace Zeka.Gateway
                     && client.AbsolutePath == "/" && client.UserInfo.Length == 0 && client.Query.Length == 0
                     && client.Fragment.Length == 0 && client != target && client != origin)
                     ClientTarget = client;
+                if (Uri.TryCreate(adminAreaOrigin, UriKind.Absolute, out var adminArea) && adminArea.Scheme == "https"
+                    && adminArea.AbsolutePath == "/" && adminArea.UserInfo.Length == 0 && adminArea.Query.Length == 0
+                    && adminArea.Fragment.Length == 0 && adminArea != target && adminArea != origin && adminArea != ClientTarget)
+                    AdminAreaTarget = adminArea;
                 foreach (var raw in configuration.GetSection(Prefix + ":ClientPeers").Get<string[]>() ?? [])
                 {
                     if (raw.Contains('%') || !System.Net.IPAddress.TryParse(raw, out var address)

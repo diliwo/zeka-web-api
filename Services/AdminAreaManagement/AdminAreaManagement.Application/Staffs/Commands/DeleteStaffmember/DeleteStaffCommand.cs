@@ -29,6 +29,7 @@ namespace AdminAreaManagement.Application.Staffs.Commands.DeleteStaff
                 {
                     if (foundedStaffMember.Softdelete)
                     {
+                        if (foundedStaffMember.TeamId is null) return;
                         foundedStaffMember.Softdelete = false;
                     }
                     else
@@ -36,8 +37,9 @@ namespace AdminAreaManagement.Application.Staffs.Commands.DeleteStaff
                         foundedStaffMember.Softdelete = true;
                     }
 
-                    var team = _repository.Team.Get(foundedStaffMember.TeamId)
-                        ?? throw new NotFoundException(nameof(Team), foundedStaffMember.TeamId);
+                    var team = foundedStaffMember.TeamId is { } teamId
+                        ? _repository.Team.Get(teamId) ?? throw new NotFoundException(nameof(Team), teamId)
+                        : null;
                     foundedStaffMember.AdvanceProjectionVersion();
                     _outbox.Stage(foundedStaffMember, team);
                     _repository.StaffMember.SoftDelete(foundedStaffMember);

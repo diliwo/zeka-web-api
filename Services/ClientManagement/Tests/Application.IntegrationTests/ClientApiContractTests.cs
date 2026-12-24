@@ -15,6 +15,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -67,7 +69,7 @@ public sealed class ClientApiContractTests : IAsyncLifetime
     public async Task Native_language_binds_patch_body_and_rejects_noncanonical_niss_safely()
     {
         var niss = SyntheticClient.Niss();
-        using var valid = await _http.PatchAsJsonAsync("/api/clients/native-language", new { niss, language = "Français" });
+        using var valid = await _http.PatchAsJsonAsync("/api/clients/native-language", new { clientId = 1, language = "Français" });
         Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
 
         using var invalid = await _http.PatchAsJsonAsync("/api/clients/native-language",
@@ -160,6 +162,94 @@ public sealed class ClientApiContractTests : IAsyncLifetime
         Assert.False(supports.GetProperty("get").TryGetProperty("requestBody", out _));
     }
 
+    [Fact]
+    public async Task Beneficiary_creation_OpenAPI_admits_only_v1_fields_and_bodyless_receipt_reads()
+    {
+        using var response = await _http.GetAsync("/swagger/v1/swagger.json");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var paths = document.RootElement.GetProperty("paths");
+        var create = paths.GetProperty("/api/Clients").GetProperty("post");
+        var schema = create.GetProperty("requestBody").GetProperty("content")
+            .GetProperty("application/json").GetProperty("schema");
+        var properties = schema.GetProperty("properties");
+        string[] fields =
+        [
+            "contractVersion", "firstName", "lastName", "dateOfBirth", "gender", "pronouns",
+            "street", "number", "box", "city", "zip", "country", "emails", "phoneNumbers"
+        ];
+        Assert.Equal(fields.Order(), properties.EnumerateObject().Select(property => property.Name).Order());
+        Assert.Equal(new[] { "contractVersion", "firstName", "lastName" },
+            schema.GetProperty("required").EnumerateArray().Select(value => value.GetString()).Order());
+        Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal("date", properties.GetProperty("dateOfBirth").GetProperty("format").GetString());
+        Assert.Equal(30, properties.GetProperty("box").GetProperty("maxLength").GetInt32());
+        Assert.Equal(5, properties.GetProperty("emails").GetProperty("maxItems").GetInt32());
+        Assert.Equal(5, properties.GetProperty("phoneNumbers").GetProperty("maxItems").GetInt32());
+
+        var receipt = paths.GetProperty("/api/Clients/creation-receipt").GetProperty("get");
+        AssertKeyHeader(create);
+        AssertKeyHeader(receipt);
+        Assert.False(receipt.TryGetProperty("requestBody", out _));
+        Assert.False(paths.GetProperty("/api/Clients/creation-eligibility").GetProperty("get")
+            .TryGetProperty("requestBody", out _));
+        Assert.DoesNotContain(paths.EnumerateObject(),
+            path => path.Name.Contains("ibis", StringComparison.OrdinalIgnoreCase));
+
+        static void AssertKeyHeader(JsonElement operation)
+        {
+            var key = Assert.Single(operation.GetProperty("parameters").EnumerateArray());
+            Assert.Equal("Idempotency-Key", key.GetProperty("name").GetString());
+            Assert.Equal("header", key.GetProperty("in").GetString());
+            Assert.True(key.GetProperty("required").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task Beneficiary_creation_rejects_malformed_input_before_calling_the_service()
+    {
+        const string valid = """{"contractVersion":1,"firstName":"Fictional","lastName":"Beneficiary"}""";
+        var key = Guid.NewGuid().ToString("D");
+        var cases = new (string Body, string[] Keys)[]
+        {
+            ("""{"contractVersion":1,"firstName":"Fictional","lastName":"Beneficiary","workerId":299}""", [key]),
+            ("""{"contractVersion":1,"firstName":"Fictional","firstName":"Duplicate","lastName":"Beneficiary"}""", [key]),
+            ("""{"contractVersion":1,"firstName":"Fictional","lastName":"Beneficiary","dateOfBirth":"2000-01-01T10:00:00Z"}""", [key]),
+            ("""{"contractVersion":1,"firstName":"Fictional","lastName":"Beneficiary","emails":["invalid address"]}""", [key]),
+            ($$"""{"contractVersion":1,"firstName":"Fictional","lastName":"Beneficiary","box":"{{new string('b', 31)}}"}""", [key]),
+            (new string('a', 16 * 1024 + 1), [key]),
+            (valid, []),
+            (valid, [key, Guid.NewGuid().ToString("D")])
+        };
+        foreach (var (body, keys) in cases)
+        {
+            var http = new DefaultHttpContext();
+            await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(body));
+            http.Request.Body = stream;
+            if (keys.Length > 0) http.Request.Headers["Idempotency-Key"] = keys;
+            var controller = new ClientsController { ControllerContext = new ControllerContext { HttpContext = http } };
+
+            // No creation service exists in this parser test. Any invalid request that dispatches will fail here.
+            var result = await controller.CreateBeneficiary(null!, TimeProvider.System, CancellationToken.None);
+            Assert.IsType<BadRequestResult>(result.Result);
+        }
+    }
+
+    [Theory]
+    [InlineData("POST", "/api/clients")]
+    [InlineData("GET", "/api/clients/creation-eligibility")]
+    [InlineData("GET", "/api/clients/creation-receipt")]
+    public async Task Beneficiary_creation_ingress_challenges_anonymous_requests_without_caching(string method, string path)
+    {
+        _http.DefaultRequestHeaders.Remove("X-Test-User");
+        using var request = new HttpRequestMessage(new HttpMethod(method), path);
+        if (request.Method == HttpMethod.Post)
+            request.Content = JsonContent.Create(new { contractVersion = 1 });
+        using var response = await _http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("same-origin")]
@@ -240,7 +330,7 @@ public sealed class ClientApiContractTests : IAsyncLifetime
     {
         public Task<int> Handle(UpdateNativeLanguageCommand request, CancellationToken cancellationToken)
         {
-            _ = Niss.Parse(request.Niss);
+            if (request.ClientId != 1) throw new InvalidOperationException("Dossier identity was not bound.");
             if (request.Language != "Français") throw new InvalidOperationException("Body was not bound.");
             return Task.FromResult(1);
         }

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Runtime.ExceptionServices;
 using AdminAreaManagement.Application.Common.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -143,6 +144,12 @@ internal sealed class TenantCommandGuard(TenantTransactionAttemptState attempt, 
 internal sealed class TenantTransactionExecutor(ApplicationDbContext database, ITenantContextAccessor tenant,
     TenantTransactionAttemptState attempt, TenantPostCommitActions postCommit) : ITenantTransactionExecutor
 {
+    private sealed class NonRetryableAttemptFailure(ExceptionDispatchInfo original)
+        : Exception("A non-replaying tenant attempt failed.")
+    {
+        public ExceptionDispatchInfo Original { get; } = original;
+    }
+
     public Task ExecuteAsync(Func<CancellationToken, Task> work, CancellationToken cancellationToken) =>
         ExecuteAsync(async token => { await work(token); return true; }, cancellationToken);
 
@@ -161,7 +168,24 @@ internal sealed class TenantTransactionExecutor(ApplicationDbContext database, I
     {
         var organisation = tenant.Current.OrganisationId.Value;
         if (organisation == Guid.Empty) throw new InvalidOperationException("Tenant context is not established.");
-        var result = await ExecuteAttemptAsync(work, organisation, cancellationToken);
+        T result;
+        try
+        {
+            // Enter EF's execution strategy without letting it retry the original failure.
+            result = await database.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+            {
+                try
+                {
+                    return await ExecuteAttemptAsync(work, organisation, cancellationToken);
+                }
+                catch (Exception error) { throw new NonRetryableAttemptFailure(ExceptionDispatchInfo.Capture(error)); }
+            });
+        }
+        catch (NonRetryableAttemptFailure failure)
+        {
+            failure.Original.Throw();
+            throw;
+        }
         await CompletePostCommitAsync(organisation);
         return result;
     }

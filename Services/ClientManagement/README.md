@@ -38,7 +38,7 @@ The file reference is grouped by project and then by feature or component. Each 
 | --- | --- |
 | [`ApiControllerBase.cs`](Client.API/Controllers/ApiControllerBase.cs) | Provides the shared controller route prefix and MediatR access. |
 | [`BeneficiariesController.cs`](Client.API/Controllers/BeneficiariesController.cs) | Exposes the versioned beneficiary lookup over HTTP. |
-| [`ClientsController.cs`](Client.API/Controllers/ClientsController.cs) | Exposes client listing, search, detail, creation and native-language update operations. |
+| [`ClientsController.cs`](Client.API/Controllers/ClientsController.cs) | Exposes client listing, search, detail, guarded beneficiary creation, scoped receipt and eligibility reads, and native-language updates. |
 | [`SupportsController.cs`](Client.API/Controllers/SupportsController.cs) | Exposes support lookup by beneficiary or referent, upsert, closure, deletion and reference data. |
 
 ### Filters
@@ -69,7 +69,6 @@ The file reference is grouped by project and then by feature or component. Each 
 | File | Purpose |
 | --- | --- |
 | [`AuthDependencyUnavailableLog.cs`](Client.API/Services/AuthDependencyUnavailableLog.cs) | Writes the Auth dependency unavailable diagnostic at most once per HTTP request. |
-| [`ClientPatch.cs`](Client.API/Services/ClientPatch.cs) | Adapts a JSON patch document to the client patch contract and exposes its replacement values. |
 | [`CurrentUserService.cs`](Client.API/Services/CurrentUserService.cs) | Reads the current HTTP user's identity and username. |
 | [`TenantAccessMiddleware.cs`](Client.API/Services/TenantAccessMiddleware.cs) | Applies the endpoint's tenant access policy and maps denial or authority unavailability to HTTP results. |
 | [`TenantRequestIdentity.cs`](Client.API/Services/TenantRequestIdentity.cs) | Holds the current request's subject, selected organisation and bearer credential for access checks. |
@@ -128,20 +127,21 @@ The file reference is grouped by project and then by feature or component. Each 
 | --- | --- |
 | [`BeneficiaryB1Contracts.cs`](Client.Application/BeneficiaryB1/BeneficiaryB1Contracts.cs) | Defines beneficiary context and interaction contracts and applies tenant authorization, validation and transaction rules for reading and recording interactions. |
 
+### Beneficiary creation
+
+| File | Purpose |
+| --- | --- |
+| [`BeneficiaryCreationRequest.cs`](Client.API/Controllers/BeneficiaryCreationRequest.cs) | Parses the strict versioned create request and opaque idempotency key. |
+| [`BeneficiaryCreationService.cs`](Client.Application/BeneficiaryCreation/BeneficiaryCreationService.cs) | Requires current membership and worker eligibility, executes one write attempt, and resolves a saved receipt under renewed access. |
+| [`BeneficiaryCreationContracts.cs`](Client.Application/BeneficiaryCreation/BeneficiaryCreationContracts.cs) | Defines the creation request, projection and committed receipt contracts. |
+
 ### Clients
 
 | File | Purpose |
 | --- | --- |
-| [`Commands/AddClient/AddClientCommand.cs`](Client.Application/Clients/Commands/AddClient/AddClientCommand.cs) | Creates and persists a client from the supplied personal, civil status and contact details. |
 | [`Commands/Exceptions/ClientBadRequestException.cs`](Client.Application/Clients/Commands/Exceptions/ClientBadRequestException.cs) | Carries an application-level error message for an invalid client request. |
-| [`Commands/Exceptions/PatchDocBadRequestException.cs`](Client.Application/Clients/Commands/Exceptions/PatchDocBadRequestException.cs) | Reports an invalid or missing client patch document. |
 | [`Commands/UpdateClient/UpdateClientCommand.cs`](Client.Application/Clients/Commands/UpdateClient/UpdateClientCommand.cs) | Defines the client update request carrying a NISS list and currently returns zero without an update. |
 | [`Commands/UpdateNativeLanguage/UpdateNativeLanguageCommand.cs`](Client.Application/Clients/Commands/UpdateNativeLanguage/UpdateNativeLanguageCommand.cs) | Looks up a client by NISS, updates the native language and saves the change. |
-| [`Commands/UpSertIbisNumber/IClientPatch.cs`](Client.Application/Clients/Commands/UpSertIbisNumber/IClientPatch.cs) | Defines the application contract for applying a client patch and validating replacement values independently of the wire format. |
-| [`Commands/UpSertIbisNumber/JsonPatchDocumentValidator.cs`](Client.Application/Clients/Commands/UpSertIbisNumber/JsonPatchDocumentValidator.cs) | Limits each client patch replacement value to 20 characters. |
-| [`Commands/UpSertIbisNumber/UpSertIbisNumberCommand.cs`](Client.Application/Clients/Commands/UpSertIbisNumber/UpSertIbisNumberCommand.cs) | Finds a client by NISS and applies the IBIS patch to the returned DTO, while the client entity has no mapped IBIS field. |
-| [`Commands/UpSertIbisNumber/UpSertIbisNumberCommandValidator.cs`](Client.Application/Clients/Commands/UpSertIbisNumber/UpSertIbisNumberCommandValidator.cs) | Applies the shared client patch validator to the IBIS upsert request. |
-| [`Model/UpdateClientDto.cs`](Client.Application/Clients/Model/UpdateClientDto.cs) | Carries the IBIS number exposed through the client patch request. |
 | [`Queries/GetClientDetail/CivilStatusDto.cs`](Client.Application/Clients/Queries/GetClientDetail/CivilStatusDto.cs) | Represents a civil-status option with its numeric value and display label. |
 | [`Queries/GetClientDetail/ClientDto.cs`](Client.Application/Clients/Queries/GetClientDetail/ClientDto.cs) | Carries client identity, contact, support, language, training and employment details for the dossier view. |
 | [`Queries/GetClientDetail/GenderDto.cs`](Client.Application/Clients/Queries/GetClientDetail/GenderDto.cs) | Represents a gender option with its numeric value and display label. |
@@ -277,9 +277,6 @@ The file reference is grouped by project and then by feature or component. Each 
 | [`Commands/CloseSupport/CloseSupportCommand.cs`](Client.Application/Supports/Commands/CloseSupport/CloseSupportCommand.cs) | Locks the support's dossier and closes the case after rechecking the end date against its start date. |
 | [`Commands/CloseSupport/CloseSupportCommandValidator.cs`](Client.Application/Supports/Commands/CloseSupport/CloseSupportCommandValidator.cs) | Validates the support end date and requires a closure reason. |
 | [`Commands/DeleteSupport/DeleteSupportCommand.cs`](Client.Application/Supports/Commands/DeleteSupport/DeleteSupportCommand.cs) | Locks the support's dossier, soft-deletes the case and looks up the previous support for the same client. |
-| [`Commands/SendReferentChangedNotification/Messaging/Config/RabbitMqExchangeSettings.cs`](Client.Application/Supports/Commands/SendReferentChangedNotification/Messaging/Config/RabbitMqExchangeSettings.cs) | Defines RabbitMQ settings for staff synchronization, staff-change routing and annual-closure messaging. |
-| [`Commands/SendReferentChangedNotification/Messaging/Dto/IspReferentChangedMessage.cs`](Client.Application/Supports/Commands/SendReferentChangedNotification/Messaging/Dto/IspReferentChangedMessage.cs) | Defines the ISP staff-change payload carrying worker and client identifiers and names. |
-| [`Commands/SendReferentChangedNotification/SendSocialWorkerChangedNotificationCommand.cs`](Client.Application/Supports/Commands/SendReferentChangedNotification/SendSocialWorkerChangedNotificationCommand.cs) | Carries the support track ID in a MediatR social-worker-change notification. |
 | [`Commands/UpsertSupport/UpsertSupportCommand.cs`](Client.Application/Supports/Commands/UpsertSupport/UpsertSupportCommand.cs) | Creates or updates a support case under dossier and worker locks and persists its staff assignment. |
 | [`Commands/UpsertSupport/UpsertSupportCommandValidator.cs`](Client.Application/Supports/Commands/UpsertSupport/UpsertSupportCommandValidator.cs) | Rejects support start dates earlier than existing dates and limits the support note to 255 characters. |
 | [`Queries/GetClientsListQuery.cs`](Client.Application/Supports/Queries/GetClientsListQuery.cs) | Projects available support tracks in start-date order for the client list. |
@@ -615,7 +612,7 @@ The file reference is grouped by project and then by feature or component. Each 
 | [`Issue81AuthorityHttpTests.cs`](Tests/Infrastructure.IntegrationTests/Issue81AuthorityHttpTests.cs) | Exercises exact eligibility echoes, service authentication, transient retry, deadlines and fail-closed Brussels calendar configuration. |
 | [`Issue83BeneficiaryB1Tests.cs`](Tests/Infrastructure.IntegrationTests/Issue83BeneficiaryB1Tests.cs) | Exercises B1 interaction writes and reads through a test host, including tenant scope, receipt replay, input bounds, concurrent closure and ambiguous commit. |
 | [`LocalStackHealthTests.cs`](Tests/Infrastructure.IntegrationTests/LocalStackHealthTests.cs) | Checks LocalStack liveness and readiness semantics, sanitized failures and continued authentication on neighboring business routes. |
-| [`MappingCharacterizationTests.cs`](Tests/Infrastructure.IntegrationTests/MappingCharacterizationTests.cs) | Characterizes Client read projections and tenant visibility, records SQL and materialization evidence, and checks the dormant IBIS patch path. |
+| [`MappingCharacterizationTests.cs`](Tests/Infrastructure.IntegrationTests/MappingCharacterizationTests.cs) | Characterizes Client read projections and tenant visibility, and records SQL and materialization evidence. |
 | [`MembershipMigrationTests.cs`](Tests/Infrastructure.IntegrationTests/MembershipMigrationTests.cs) | Checks that membership backfill requires an unambiguous reviewed mapping and retains existing rows. |
 | [`packages.lock.json`](Tests/Infrastructure.IntegrationTests/packages.lock.json) | Pins the infrastructure integration suite’s NuGet dependency graph for locked restores. |
 | [`PostgreSqlRoleCatalogEvidenceTests.cs`](Tests/Infrastructure.IntegrationTests/PostgreSqlRoleCatalogEvidenceTests.cs) | Migrates a fresh PostgreSQL instance through owner-role assumption and compares the Client role catalog to the security manifest, including privilege denials. |

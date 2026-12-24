@@ -6,8 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ClientManagement.Application.Common.Authorization;
-using ClientManagement.Application.Common.Behaviours;
-using ClientManagement.Application.Clients.Commands.AddClient;
+using ClientManagement.Application.BeneficiaryCreation;
 using ClientManagement.Application.Lifecycle;
 using ClientManagement.Infrastructure.Messaging;
 using ClientManagement.Infrastructure.Persistence;
@@ -70,7 +69,7 @@ public sealed class ClientOrganisationClosureParticipantEvidenceTests(PostgreSql
         Assert.Equal(completed.ReceiptHash, replay.ReceiptHash);
 
         var application = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            ExecuteActualAddClientCommand(providerA, organisation, 33));
+            ExecuteActualBeneficiaryCreation(organisation));
         Assert.Equal("organisation_closure_fence_active", application.Message);
         var oneShot = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             InTenant(providerA, organisation, async services =>
@@ -490,37 +489,32 @@ public sealed class ClientOrganisationClosureParticipantEvidenceTests(PostgreSql
                 await services.GetRequiredService<ApplicationDbContext>().SaveChangesAsync(token);
             }, default));
 
-    private async Task<int> ExecuteActualAddClientCommand(
-        IServiceProvider provider,
-        Guid organisation,
-        int sequence)
+    private async Task<int> ExecuteActualBeneficiaryCreation(Guid organisation)
     {
-        await using var scope = provider.CreateAsyncScope();
-        var tenant = scope.ServiceProvider.GetRequiredService<TenantContextScope>();
-        var membership = new AuthorizedTenantMembership(
-            organisation,
-            Guid.NewGuid(),
-            ["Clients.Create"],
-            "life-02-client-evidence",
-            DateTimeOffset.UtcNow);
-        var operation = new TenantOperation(
-            new FixedTenantAccess(membership),
-            new FixedOperationIdentity(organisation),
-            tenant,
-            tenant);
-        var behavior = new AuthorizationBehaviour<AddClientCommand, int>(operation,
-            scope.ServiceProvider.GetRequiredService<ITenantTransactionExecutor>(),
-            new PostCommitNotifications(),
-            scope.ServiceProvider.GetRequiredService<ClientManagement.Application.ActionWrites.IActionWriteStore>());
-        return await behavior.Handle(new AddClientCommand(), async () =>
+        var services = ProductionServices();
+        services.AddScoped(provider =>
         {
-            var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            var client = ClientManagement.Tests.Common.SyntheticClient.Create(
-                ClientManagement.Tests.Common.SyntheticClient.Niss(sequence));
-            context.Clients.Add(client);
-            await context.SaveChangesAsync();
-            return client.Id;
-        }, default);
+            var tenant = provider.GetRequiredService<TenantContextScope>();
+            var membership = new AuthorizedTenantMembership(
+                organisation,
+                Guid.NewGuid(),
+                ["Clients.Create", "Clients.ViewAll"],
+                "life-02-client-evidence",
+                DateTimeOffset.UtcNow);
+            return new TenantOperation(
+                new FixedTenantAccess(membership),
+                new FixedOperationIdentity(organisation, Guid.NewGuid().ToString("D")),
+                tenant,
+                tenant);
+        });
+        services.AddScoped<BeneficiaryCreationService>();
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var creation = scope.ServiceProvider.GetRequiredService<BeneficiaryCreationService>();
+        var input = new CreateBeneficiaryV1("Fictional", "Beneficiary", null, null, null, null, null, null,
+            null, null, null, [], []);
+        return await creation.CreateAsync(input, Guid.NewGuid().ToString("D"), default);
     }
 
     private async Task RuntimeSql(Guid organisation, string sql)
@@ -769,10 +763,7 @@ public sealed class ClientOrganisationClosureParticipantEvidenceTests(PostgreSql
 
     private sealed record TableDigest(int Count, string Sha256);
 
-    private sealed record FixedOperationIdentity(Guid SelectedOrganisationId) : IOperationIdentity
-    {
-        public string SubjectId => "life-02-client-evidence";
-    }
+    private sealed record FixedOperationIdentity(Guid SelectedOrganisationId, string SubjectId) : IOperationIdentity;
 
     private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {

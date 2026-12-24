@@ -7,8 +7,6 @@ namespace ClientManagement.Application.QuarterlyMonitorings.Common
         public string ClientName { get; set; }
         public string ClientLastName { get; set; }
         public string ClientFirstName { get; set; }
-        public string ClientNiss { get; set; }
-        public string ClientDossier { get; set; }
         public int StaffMemberId { get; set; }
         public string StaffMemberName { get; set; }
         public string StaffMemberLastName { get; set; }

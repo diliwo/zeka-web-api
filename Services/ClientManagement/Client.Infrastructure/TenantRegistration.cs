@@ -24,7 +24,14 @@ public static class TenantRegistration
         services.TryAddScoped<ITenantContextInitializer>(sp => sp.GetRequiredService<TenantContextScope>());
         services.AddHttpClient("TenantWorkerAccess").ConfigurePrimaryHttpMessageHandler(() =>
             new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
-        services.AddHttpClient<ICurrentTenantAccess, CurrentTenantAccessClient>(client =>
+        services.AddScoped<ICaseWorkerProjectionRead, CaseWorkerProjectionRead>();
+        services.AddHttpClient<ICurrentTenantAccess, CurrentTenantAccessClient>(ConfigureAuthClient)
+            .ConfigurePrimaryHttpMessageHandler(NewAuthHandler);
+        services.AddHttpClient<IStaffMembershipLink, StaffMembershipClient>(ConfigureAuthClient)
+            .ConfigurePrimaryHttpMessageHandler(NewAuthHandler);
+        return services;
+
+        void ConfigureAuthClient(HttpClient client)
         {
             var address = configuration["TenantAuthorization:AuthManagementUrl"];
             if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps
@@ -32,10 +39,11 @@ public static class TenantRegistration
                 throw new InvalidOperationException("TenantAuthorization:AuthManagementUrl must be an HTTPS service URL.");
             client.BaseAddress = uri;
             client.Timeout = TimeSpan.FromSeconds(2);
-        }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+        }
+
+        static HttpClientHandler NewAuthHandler() => new()
         {
             AllowAutoRedirect = false, UseCookies = false
-        });
-        return services;
+        };
     }
 }

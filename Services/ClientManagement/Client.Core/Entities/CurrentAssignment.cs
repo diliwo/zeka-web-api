@@ -8,4 +8,9 @@ public static class CurrentAssignment
     public static Expression<Func<SocialCase, bool>> ActiveOn(DateTime date) =>
         support => !support.Softdelete && support.StartDate <= date
             && (support.EndDate == null || support.EndDate > date);
+
+    public static Expression<Func<SocialCase, bool>> ActiveAt(DateTime instantUtc, DateTime legacyBoundary) =>
+        support => !support.Softdelete && (support.StartedAtUtc.HasValue
+            ? support.StartedAtUtc <= instantUtc && support.EndDate == null
+            : support.StartDate <= legacyBoundary && (support.EndDate == null || support.EndDate > legacyBoundary));
 }

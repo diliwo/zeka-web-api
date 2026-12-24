@@ -1,9 +1,6 @@
 using System.Data.Common;
 using System.Reflection;
 using System.Text;
-using ClientManagement.API.Services;
-using ClientManagement.Application.Clients.Commands.UpSertIbisNumber;
-using ClientManagement.Application.Clients.Model;
 using ClientManagement.Application.Assessments.Queries.GetBilansList;
 using ClientManagement.Application.Assessments.Queries.GetCurrentBilan;
 using ClientManagement.Application.Assessments.Queries.GetLastBilan;
@@ -24,7 +21,6 @@ using ClientManagement.Core.Entities;
 using ClientManagement.Core.Enums;
 using ClientManagement.Infrastructure.Persistence;
 using ClientManagement.Tests.Common;
-using Microsoft.AspNetCore.JsonPatch;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -131,7 +127,7 @@ public sealed class MappingCharacterizationTests(PostgreSqlClientRuntimeDatabase
         await Observe("client-list-null-email", other, clients, "Clients.ViewAll",
             r => new GetClientsQuery.GetClientsQueryHandler(r).Handle(clients, default),
             x => { var row = Assert.Single(x.Clients); Assert.Equal(other.Client, row.ClientId); Assert.Null(row.EmailAddress); });
-        var search = new GetClientsBySearchTextQuery { SearchText = "synthetic-own" };
+        var search = new GetClientsBySearchTextQuery { SearchText = "Synthetic" };
         await Observe("client-search", own, search, "Clients.ViewAssigned",
             r => new GetClientsBySearchTextQuery.GetClientsBySearchTextQueryHandler(r).Handle(search, default),
             x => Assert.Equal(own.Client, Assert.Single(x.Clients).ClientId));
@@ -253,37 +249,6 @@ public sealed class MappingCharacterizationTests(PostgreSqlClientRuntimeDatabase
                 output.WriteLine("ZEK39_DIAGNOSTIC|" + id + "|" + error.Message.ReplaceLineEndings(" "));
             }
         }
-    }
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("synthetic-ibis")]
-    public async Task Dormant_ibis_returns_the_patch_without_a_matching_entity_member(string? value)
-    {
-        var sequence = value is null ? 695 : 696;
-        var seed = await SeedAsync("ibis", sequence);
-        var niss = SyntheticClient.Niss(sequence: sequence);
-        var patch = new JsonPatchDocument<UpdateClientDto>();
-        patch.Replace(x => x.IbisNumber, value);
-        var request = new UpSertIbisNumberCommand { Niss = niss, PatchDoc = new ClientPatch(patch) };
-
-        reads.Commands.Clear();
-        var patched = await Query(seed, request, "Clients.EditAll", async repository =>
-        {
-            var before = await repository.Client.GetClientByNissAsync(niss);
-            var handler = new UpSertIbisNumberCommand.UpSertIbisNumberCommandHandler(repository);
-            var result = await handler.Handle(request, default);
-            var after = await repository.Client.GetClientByNissAsync(niss);
-
-            Assert.Equal(before.Id, after.Id);
-            Assert.Equal(before.Ssn, after.Ssn);
-            Assert.Equal(before.ReferenceNumber, after.ReferenceNumber);
-            Assert.Equal(before.FullName, after.FullName);
-            return result;
-        }, readOnly: false);
-        Assert.Equal(value, patched.IbisNumber);
-        Assert.Null(typeof(Client).GetProperty(nameof(UpdateClientDto.IbisNumber)));
-        Assert.Contains(reads.Commands, command => command.Sql.TrimStart().StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task<T> Query<T>(Seed seed, object request, string grant, Func<RepositoryManager, Task<T>> handle, bool readOnly = true)

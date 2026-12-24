@@ -1,4 +1,4 @@
-﻿using ClientManagement.Core.Entities;
+using ClientManagement.Core.Entities;
 using ClientManagement.Core.Interfaces;
 using LinqKit;
 using Microsoft.EntityFrameworkCore;
@@ -66,8 +66,6 @@ namespace ClientManagement.Infrastructure.Persistence
 
                 predicate = predicate.Or(p => p.FirstName.ToLower().Contains(text.ToLower().Trim()));
                 predicate = predicate.Or(p => p.LastName.ToLower().Contains(text.ToLower().Trim()));
-                predicate = predicate.Or(p => p.Ssn.ToLower().Contains(text.ToLower().Trim()));
-                predicate = predicate.Or(p => p.ReferenceNumber.ToLower().Contains(text.ToLower().Trim()));
 
                 clients = clients.Where(predicate);
             }

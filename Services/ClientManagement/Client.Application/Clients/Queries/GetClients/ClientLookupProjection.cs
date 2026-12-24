@@ -11,7 +11,6 @@ internal static class ClientLookupProjection
             ClientId = client.Id,
             EmailAddress = client.Email!.EmailAddress,
             Name = client.LastName + " " + client.FirstName,
-            Ssn = client.Ssn,
-            Gender = client.Gender == Gender.Male ? "H" : "F"
+            Gender = client.GenderIdentity ?? (client.Gender == null ? null : client.Gender == Gender.Male ? "H" : "F")
         });
 }

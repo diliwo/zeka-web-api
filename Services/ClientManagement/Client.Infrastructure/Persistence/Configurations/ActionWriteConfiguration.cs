@@ -62,7 +62,7 @@ public sealed class IdempotencyReceiptConfiguration : IEntityTypeConfiguration<I
         b.ToTable("IdempotencyReceipts");
         b.HasKey(x => x.Id);
         b.HasIndex(x => new { x.OrganisationId, x.ActorMembershipId, x.Operation, x.ClientKey }).IsUnique();
-        b.HasOne<Client>().WithMany().HasForeignKey(x => new { x.ClientId, x.OrganisationId })
+        b.HasOne(x => x.Client).WithMany().HasForeignKey(x => new { x.ClientId, x.OrganisationId })
             .HasPrincipalKey(x => new { x.Id, x.OrganisationId }).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<Interaction>().WithMany().HasForeignKey(x => new { x.InteractionId, x.OrganisationId })
             .HasPrincipalKey(x => new { x.Id, x.OrganisationId }).OnDelete(DeleteBehavior.Restrict);

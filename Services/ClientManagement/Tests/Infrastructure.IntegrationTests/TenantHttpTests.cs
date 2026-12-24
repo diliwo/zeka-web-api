@@ -203,6 +203,65 @@ public sealed class TenantHttpTests
         Assert.Equal(1, calls);
     }
 
+    [Theory]
+    [InlineData("Clients.Create,Clients.ViewAssigned", true, true, false)]
+    [InlineData("Clients.Create,Clients.ViewAll", true, true, true)]
+    [InlineData("Clients.Create", true, false, false)]
+    [InlineData("Clients.ViewAssigned", true, false, false)]
+    [InlineData("Clients.Create,Clients.EditAll", true, false, false)]
+    [InlineData("Clients.create,Clients.ViewAll", true, false, false)]
+    [InlineData("Clients.ViewAssigned", false, true, false)]
+    [InlineData("Clients.EditAll", false, false, false)]
+    public async Task Beneficiary_creation_requires_current_create_and_read_while_receipts_require_current_read(
+        string permissions, bool requireCreate, bool authorized, bool viewAll)
+    {
+        var subject = Guid.NewGuid();
+        var organisation = Guid.NewGuid();
+        var membership = Guid.NewGuid();
+        var scope = new TenantContextScope();
+        var calls = 0;
+        using var http = new HttpClient(new ResponseHandler(request =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal($"/api/v1/tenant-access/{organisation:D}", request.RequestUri!.AbsolutePath);
+            return new(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new
+                {
+                    ContractVersion = 1,
+                    SubjectId = subject.ToString("D"),
+                    OrganisationId = organisation,
+                    OrganisationMembershipId = membership,
+                    DecisionVersion = "1",
+                    ObservedAtUtc = DateTimeOffset.UtcNow,
+                    EffectivePermissionCodes = permissions.Split(',')
+                })
+            };
+        })) { BaseAddress = new("https://auth.invalid/") };
+        var operation = new TenantOperation(new CurrentTenantAccessClient(http, new Credential()),
+            new Identity(subject.ToString("D"), organisation), scope, scope);
+
+        if (authorized)
+        {
+            var actor = await operation.AuthorizeBeneficiaryCreationAsync(requireCreate, default);
+            Assert.Equal(subject, actor.SubjectId);
+            Assert.Equal(organisation, actor.OrganisationId);
+            Assert.Equal(membership, actor.MembershipId);
+            Assert.Equal(viewAll, actor.CanViewAll);
+            Assert.Equal(!viewAll, operation.AssignedOnly);
+            Assert.Equal(organisation, scope.Current.OrganisationId.Value);
+        }
+        else
+        {
+            var denied = await Assert.ThrowsAsync<TenantAccessException>(() =>
+                operation.AuthorizeBeneficiaryCreationAsync(requireCreate, default));
+            Assert.Equal(AccessFailure.Denied, denied.Failure);
+            Assert.ThrowsAny<InvalidOperationException>(() => scope.Current);
+        }
+        Assert.Equal(1, calls);
+    }
+
     [Fact]
     public async Task Overall_deadline_exhaustion_prevents_another_attempt()
     {
