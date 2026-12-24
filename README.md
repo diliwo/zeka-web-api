@@ -53,7 +53,7 @@ For local package restore and CI details, see [Private package restore](Docs/sec
 | [`.gitignore`](.gitignore) | Keeps generated build outputs, editor files and selected local configuration out of Git. |
 | [`AGENTS.md`](AGENTS.md) | Sets repository engineering, architecture, security and verification rules. |
 | [`Directory.Build.props`](Directory.Build.props) | Selects the Linux x64 NuGet lockfile for restores using that runtime contract. |
-| [`LICENSE`](LICENSE) | Contains the GNU Affero General Public License, version 3. |
+| [`LICENSE`](LICENSE) | Contains the Apache License, Version 2.0. |
 | [`README.md`](README.md) | Explains the repository layout, architecture and root files. |
 | [`docker-compose.dcproj`](docker-compose.dcproj) | Defines the Visual Studio Linux Docker Compose project and its launch settings. |
 | [`docker-compose.override.yml`](docker-compose.override.yml) | Applies local environment and port overrides to the gateway in the root Compose stack. |
@@ -62,3 +62,9 @@ For local package restore and CI details, see [Private package restore](Docs/sec
 | [`launchSettings.json`](launchSettings.json) | Defines the solution-level Visual Studio Docker Compose launch profile. |
 | [`nuget.config`](nuget.config) | Declares NuGet.org and GitHub Packages as package sources. |
 | [`zeka-web-api.sln`](zeka-web-api.sln) | Groups the gateway, service, shared library, tooling and test projects, and the Compose project. |
+
+## License
+
+Zeka Web API is licensed under the [Apache License, Version 2.0](LICENSE).
+Third-party components remain subject to their own license terms. Earlier revisions
+distributed under the GNU AGPLv3 retain their existing license terms.
