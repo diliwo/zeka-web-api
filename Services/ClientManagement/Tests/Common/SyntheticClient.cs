@@ -17,8 +17,10 @@ internal static class SyntheticClient
         return body.ToString("D9", CultureInfo.InvariantCulture) + check.ToString("D2", CultureInfo.InvariantCulture);
     }
 
-    public static Client Create(string? niss) => new(
-        "synthetic-reference", CivilStatus.Divorced, "Synthetic", "Client", Gender.Male,
+    public static Client Create(string? niss) => Create(niss, "Synthetic", "Client");
+
+    public static Client Create(string? niss, string firstName, string lastName) => new(
+        "synthetic-reference", CivilStatus.Divorced, firstName, lastName, Gender.Male,
         new DateTime(1980, 3, 15), "Test place", "Test nationality", niss!,
         new Email("synthetic@example.invalid"), new Phone("0123456789"), new Phone("0123456789"),
         new Language("English"), new Language("Français"),
