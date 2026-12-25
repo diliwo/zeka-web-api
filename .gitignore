@@ -261,3 +261,5 @@ Services/ClientManagement/Client.API/obj
 Services/ClientManagement/Client.Infrastructure/obj
 Services/ClientManagement/Client.Application/obj
 Services/ClientManagement/Client.Core/obj
+.codex/
+
